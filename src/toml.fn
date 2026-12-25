@@ -1,5 +1,5 @@
-# TOML 1.1: text parsed into a `Toml` tree, a tree written as text, and a tree
-# decoded into types of your own.
+# Parses TOML 1.1 text into a `Toml` tree, writes a tree as text, and decodes a
+# tree into types of your own.
 #
 # ```ruby
 # Server : {host: Str, port: U16}
@@ -14,8 +14,8 @@
 # )
 # ```
 #
-# `Toml.decode_str(text, server)` then returns a `Server`, or an error that says
-# what is wrong and where.
+# `Toml.decode_str(text, server)` then returns a `Server`, or an error that
+# describes the problem and gives its position.
 
 package {}
 
@@ -53,8 +53,9 @@ export {
 #
 # An integer can have any size, though many other programs accept only those
 # that fit in 64 bits. A table keeps the order its keys were written in, which
-# `equals` ignores. The four kinds of date and time are plain records, which
-# need not be of a day that exists unless `from_str` returned them.
+# `equals` ignores. The four kinds of date and time are plain records. A record
+# that you build yourself can have a day that does not exist, but `from_str`
+# rejects such a day.
 Toml : [
   String(Str),
   Int(Int),
@@ -67,8 +68,8 @@ Toml : [
   Array(List(Toml)),
   Table(Map(Str, Toml)),
 ].(
-  # Parses a document into a `Table`, or returns a `ParseError` that says what
-  # is wrong and where.
+  # Parses a document into a `Table`, or returns a `ParseError` with the problem
+  # and its position.
   #
   # Decimals of a second after the ninth are cut off. Keys and arrays may nest
   # 256 deep.
@@ -82,7 +83,7 @@ Toml : [
   expect Toml.from_str("a = 1\na = 2").map_error(.message())
     == Error("the key `a` is already defined at line 2, column 1")
 
-  # Parses a document from its UTF-8 bytes, as a file has them.
+  # Parses a document from its UTF-8 bytes, such as the contents of a file.
   #
   # Bytes that are not UTF-8 are an error. See also `from_str`.
   from_utf8 : List(U8) -> Result(Toml, ParseError)
@@ -112,9 +113,9 @@ Toml : [
 
   # Writes a table as a document, with a `[header]` for each table inside it.
   #
-  # Any other value is written as it is after a `=`. Keys keep their order, but
-  # those with a header follow those without. A date that does not exist is
-  # written as it is, and `from_str` rejects it.
+  # Any other value is written as it would be after a `=`. Keys keep their
+  # order, but those with a header follow those without. A date that does not
+  # exist is still written, and `from_str` rejects the result.
   encode : Toml -> Str
   encode(Table(entries)) -> write_document(entries)
   encode(value) -> write_value("", value)
@@ -326,20 +327,22 @@ Toml : [
 
   # Returns whether two values are the same, whatever the order of keys.
   #
-  # `1` and `1.0` differ, and so do one moment's times at two offsets.
+  # `1` and `1.0` differ. So do two times with different offsets, even when they
+  # are the same moment.
   equals : (Toml, Toml) -> Bool
   expect Toml.table([("a", Int(1)), ("b", Int(2))])
     == Toml.table([("b", Int(2)), ("a", Int(1))])
 
-  # Returns the value as Faun writes it. See `encode` for its TOML.
+  # Returns the value as Faun source. `encode` returns it as TOML.
   inspect : Toml -> Str
 )
 
-# Why decoding failed.
+# The reason that decoding failed.
 #
-# `Unexpected` has what was expected and the value found. `AtField` and `AtIndex`
-# say where inside a table or an array an error is. Return `InvalidValue` with
-# a message of your own for a value your program cannot use.
+# `Unexpected` holds a description of the expected value, and the value found.
+# `AtField` and `AtIndex` give the position of an error inside a table or an
+# array. Return `InvalidValue` with a message of your own for a value your
+# program cannot use.
 DecodeError : [
   Unexpected(Str, Toml),
   MissingField(Str),
@@ -350,7 +353,7 @@ DecodeError : [
   AtIndex(Nat, DecodeError),
   InvalidToml(ParseError),
 ].(
-  # Describes the error, after the key where it is.
+  # Describes the error in words, after the path to the value.
   message : DecodeError -> Str
   message(error) -> describe_at(error, "")
   expect AtField("servers", AtIndex(1, MissingField("port"))).message()
@@ -361,20 +364,20 @@ DecodeError : [
   # Returns whether two errors are the same.
   equals : (DecodeError, DecodeError) -> Bool
 
-  # Returns the error as Faun writes a value. See `message` for its text.
+  # Returns the error as Faun source. `message` describes it in words.
   inspect : DecodeError -> Str
 )
 
-# A decoded value, or why decoding failed.
+# A decoded value, or the reason that decoding failed.
 #
-# It also has the keys it read from a table, so that `Fields.finish` can reject
-# a key that nothing read.
+# It also records which keys of a table were read, so that `Fields.finish` can
+# reject a key that was not read.
 Decode(a) : [Decoded(a, List(Str)), Failed(DecodeError)].(
-  # Returns a value that is decoded already.
+  # Returns a decode that succeeds with the given value.
   of : a -> Decode(a)
   of(value) -> Decoded(value, [])
 
-  # Returns the result of code that is not a decoder as a decode.
+  # Returns the result as a decode, for code that is not itself a decoder.
   of_result : Result(a, DecodeError) -> Decode(a)
   of_result(Ok(value)) -> of(value)
   of_result(Error(error)) -> Failed(error)
@@ -384,14 +387,14 @@ Decode(a) : [Decoded(a, List(Str)), Failed(DecodeError)].(
     .result()
     .map_error(.message()) == Error("`a`: not used")
 
-  # Returns the decoded value, or why decoding failed.
+  # Returns the decoded value, or the `DecodeError` of a failure.
   result : Decode(a) -> Result(a, DecodeError)
   result(Decoded(value, _)) -> Ok(value)
   result(Failed(error)) -> Error(error)
 
-  # Combines two decodes, or fails as the first that failed.
+  # Combines two decodes into one, or fails with the first error.
   #
-  # It builds a record a field at a time, as `Decode.sequence.{x: …, y: …}`.
+  # Use it to build a record: `Decode.sequence.{x: …, y: …}`.
   sequence : (Decode(a), Decode(b), (a, b) -> c) -> Decode(c)
   sequence(Failed(error), _, _) -> Failed(error)
   sequence(_, Failed(error), _) -> Failed(error)
@@ -407,7 +410,8 @@ Decode(a) : [Decoded(a, List(Str)), Failed(DecodeError)].(
 
   # Continues with a decode chosen by the decoded value.
   #
-  # Use it to check a value, or to read a key that says which others to expect.
+  # Use it to check a value, or to read a key that determines which others to
+  # expect.
   try_map : (Decode(a), a -> Decode(b)) -> Decode(b)
   try_map(Decoded(value, read), next) -> next(value) is (
     Decoded(found, others) then Decoded(found, read.concat(others))
@@ -470,7 +474,7 @@ Fields : Result(Map(Str, Toml), DecodeError).(
     fields.finish_loose(fields.nat("port").default(443)).result() == Ok(443)
   )
 
-  # Reads a key by any decoder, as `fields.field("day", Toml.local_date)`.
+  # Reads a key with any decoder, as in `fields.field("day", Toml.local_date)`.
   field : (Fields, Str, Toml -> Decode(a)) -> Field(a)
   field(Fields(Error(error)), _, _) -> Rejected(error)
   field(Fields(Ok(entries)), key, decode) -> entries.get(key) is (
@@ -481,7 +485,7 @@ Fields : Result(Map(Str, Toml), DecodeError).(
     )
   )
 
-  # Reads a key by the `from_toml` of the type it is decoded to.
+  # Reads a key with the `from_toml` of the type that it is decoded to.
   decode : (Fields, Str) -> Field(a) where a.from_toml : Toml -> Decode(a)
   decode(fields, key) -> field(fields, key, |value| a.from_toml(value))
 
@@ -530,8 +534,8 @@ Fields : Result(Map(Str, Toml), DecodeError).(
   timestamp(fields, key) -> field(fields, key, Toml.timestamp)
 )
 
-# What reading a key found. `required`, `default` and `optional` say what an
-# absent key means.
+# The result of reading a key by name: present, absent or rejected. `required`,
+# `default` and `optional` choose the result for an absent key.
 Field(a) : [Present(Str, a), Absent(Str), Rejected(DecodeError)].(
   # Returns the value, or fails with `MissingField` when the key is absent.
   required : Field(a) -> Decode(a)
@@ -570,7 +574,7 @@ natural(value is Int(number), expected, convert) ->
   )
 natural(value, expected, _) -> unexpected(expected, value)
 
-# The error's text, `path` being the key that leads to it.
+# The error's text. `path` is the path to the value.
 describe_at : (DecodeError, Str) -> Str
 describe_at(AtField(key, error), "") -> describe_at(error, write_key("", key))
 describe_at(AtField(key, error), path) -> describe_at(error, write_key("${path}.", key))
@@ -587,7 +591,7 @@ describe(InvalidValue(message)) -> message
 describe(InvalidToml(error)) -> error.message()
 describe(AtField(_, error) | AtIndex(_, error)) -> describe(error)
 
-# An integer is shown itself, since its size may be what is wrong.
+# An integer is shown in full, since its size may be the problem.
 kind_of : Toml -> Str
 kind_of(String(_)) -> "a string"
 kind_of(Int(number)) -> "${number}"
@@ -602,18 +606,19 @@ kind_of(Table(_)) -> "a table"
 
 # Parsing ------------------------------------------------------------------
 
-# A table while a document is read. What wrote a table decides what may still
-# add to it, which a finished `Toml` does not say.
+# A table while its document is being parsed. The keys that can still be added
+# to it depend on the syntax that created it, which a finished `Toml` does not
+# record.
 Entries = Map(Str, Entry)
 
 Entry : [Complete(Toml), Open(Origin, Entries), Tables(List(Entries))]
 
-# What created a table: a longer header, `[a]` for `[a.b]`, a header of its own,
-# or a key with dots.
+# The syntax that created a table: a longer header, `[a]` for `[a.b]`, a header
+# of its own, or a key with dots.
 Origin : [Implied, Header, Dotted]
 
-# How many keys and arrays may lead to a value. Each is a call, so this bounds
-# the stack that a document can use.
+# The most keys and arrays that can lead to a value. Each is a recursive call,
+# so this limits the stack that a document can use.
 deepest : Nat
 deepest = 256
 
@@ -624,14 +629,14 @@ parse_document(text) -> (
   Ok(Table(finished(parse_sections(rest, entries)?)))
 )
 
-# The headers and what follows each, from the first header on.
+# The sections from the first header to the end of the document.
 parse_sections : (List(U8), Entries) -> Result(Entries, Stop)
 parse_sections([], root) -> Ok(root)
 parse_sections(['[', '[', *rest], root) -> parse_section(rest, OfArray, root)
 parse_sections(['[', *rest], root) -> parse_section(rest, OfTable, root)
 parse_sections(at, _) -> stopped("a key", at)
 
-# A section after the bracket or two that begin its header.
+# A section, from after the `[` or `[[` that begins its header.
 parse_section : (List(U8), Section, Entries) -> Result(Entries, Stop)
 parse_section(text, section, root) -> (
   start = skip_spaces(text)
@@ -645,7 +650,8 @@ parse_section(text, section, root) -> (
   parse_sections(rest, placed(root, keys, entry_of(section, entries)))
 )
 
-# What a header begins: a table, or one more table of an array.
+# The kind of section that a header begins: a table, or one more table of an
+# array.
 Section : [OfTable, OfArray]
 
 entry_of : (Section, Entries) -> Entry
@@ -695,7 +701,7 @@ parse_value(text, depth) -> text is (
   _ then stopped("a value", text)
 )
 
-# The rest of an array, `values` being those before it.
+# The rest of an array. `values` holds the elements before it.
 parse_array : (List(U8), List(Toml), Nat) -> Parsed(Toml)
 parse_array(text, values, depth) -> skip_lines(text)? is (
   [']', *rest] then Ok((Array(values), rest))
@@ -710,7 +716,7 @@ parse_array(text, values, depth) -> skip_lines(text)? is (
   )
 )
 
-# The rest of an inline table, `entries` being those before it.
+# The rest of an inline table. `entries` holds the entries before it.
 parse_inline_table : (List(U8), Entries, Nat) -> Parsed(Toml)
 parse_inline_table(text, entries, depth) -> skip_lines(text)? is (
   ['}', *rest] then Ok((Table(finished(entries)), rest))
@@ -763,8 +769,9 @@ of_moment(AtTime(time)) -> LocalTime(time)
 of_moment(Local(both)) -> LocalDateTime(both)
 of_moment(Fixed(both)) -> OffsetDateTime(both)
 
-# The entries that an entry at the key would add to, which are none for a new
-# one. An error where the document has already given the key another meaning.
+# The existing entries that a new entry at the key would add to, or none for a
+# new key. An error when the document has already used the key for something
+# else.
 added_to : (Entries, List(Str), Entry) -> Result(Entries, [Taken])
 added_to(_, [], _) -> Ok(Map.empty)
 added_to(entries, [key, *rest], new) -> entries.get(key) is (
@@ -777,9 +784,9 @@ added_to(entries, [key, *rest], new) -> entries.get(key) is (
   Ok(old) then added_to(inner_entries(old, new)?, rest, new)
 )
 
-# The table that a longer key goes through. A header goes through any table that
-# is open and the last of an array's, and a key with dots only through tables
-# that such keys created.
+# The table that a longer key goes through. A header can go through any open
+# table, and through the last table of an array. A key with dots can go only
+# through tables that such keys created.
 inner_entries : (Entry, Entry) -> Result(Entries, [Taken])
 inner_entries(Open(Dotted, inner), _) -> Ok(inner)
 inner_entries(_, Complete(_)) -> Error(Taken)
@@ -787,7 +794,7 @@ inner_entries(Open(_, inner), _) -> Ok(inner)
 inner_entries(Tables([*_, last]), _) -> Ok(last)
 inner_entries(_, _) -> Error(Taken)
 
-# The entries with one at the key, which `added_to` accepted.
+# The entries with the new entry at the key, which `added_to` has accepted.
 placed : (Entries, List(Str), Entry) -> Entries
 placed(entries, [], _) -> entries
 placed(entries, [key], Tables(new)) -> entries.update_or(key, Tables([]), |old|
@@ -858,12 +865,13 @@ has_header(Table(_)) -> True
 has_header(Array([first, *rest])) -> [first, *rest].all(|value| value is Table(_))
 has_header(_) -> False
 
-# The headers inside a table imply it, unless it has pairs of its own.
+# A table needs a header when it is empty or has pairs of its own. Otherwise the
+# headers of the tables inside it imply it.
 needs_header : Map(Str, Toml) -> Bool
 needs_header(entries) ->
   entries.is_empty() | entries.values().any(|value| !has_header(value))
 
-# The text, then the value. An array too long for a line has one for each
+# The text, then the value. An array too long for one line has a line for each
 # element.
 write_wide : (Str, Toml) -> Str
 write_wide(text, value is Array(values)) -> (
@@ -921,7 +929,7 @@ expect parses("a = 1979-05-27 07:32:00Z", [("a", OffsetDateTime({
   offset_minutes: 0,
 }))])
 
-# A date before a space that no time follows ends there.
+# A date ends at a space that is not followed by a time.
 expect parses("a = 1979-05-27 # day", [("a", LocalDate({year: 1979, month: 5, day: 27}))])
 expect stops("a = 1979-05-27 x", Expected("the end of the line"), 1, 16)
 expect stops("a = 1979-05-27 7", InvalidDateTime, 1, 5)
@@ -934,15 +942,15 @@ expect parses("[[a]]\nb = 1\n[a.c]\n[[a]]\nb = 2", [("a", Array([
   Toml.table([("b", Int(2))]),
 ]))])
 
-# A table can follow the tables inside it, once.
+# A table's own header can come after the tables inside it, but only once.
 expect parses("[a.b]\nc = 1\n[a]\nd = 2", [
   ("a", Toml.table([("b", Toml.table([("c", Int(1))])), ("d", Int(2))])),
 ])
 expect stops("[a.b]\n[a]\n[a]", DuplicateKey("a"), 3, 2)
 expect stops("[a.b]\n[a]\nb = 2", DuplicateKey("b"), 3, 1)
 
-# What is complete cannot be added to: an inline table, an array, a table of
-# another section.
+# These are complete, so nothing can be added to them: an inline table, an
+# array, and a table from another section.
 expect stops("a = {b = 1}\na.c = 2", DuplicateKey("a.c"), 2, 1)
 expect stops("a = [{}]\n[[a]]", DuplicateKey("a"), 2, 3)
 expect stops("a.b = 1\n[a]", DuplicateKey("a"), 2, 2)
@@ -965,8 +973,8 @@ nested(depth) -> "a = ".concat("[".repeat(depth)).concat("]".repeat(depth))
 
 expect Toml.from_str(nested(255)).is_ok() & stops(nested(256), NestedTooDeep, 1, 260)
 
-# A document is written as a person would: pairs before headers, no header that
-# another implies, and a long array on lines of its own.
+# A document is written with pairs before headers, without headers that others
+# imply, and with each element of a long array on its own line.
 expect Toml.from_str("a.b.c = 1\nd = 2\n[[e.f]]\ng = {}\n[[e.f]]\nh = [{x = 1}, 2]")
   .map(.encode()) == Ok("d = 2
 
@@ -992,7 +1000,7 @@ Port : Nat.(
   equals : (Port, Port) -> Bool
 )
 
-# A type's own decoder is found by the type.
+# `Fields.decode` uses the `from_toml` of the type.
 expect (
   fields = Fields.of(Toml.table([("port", Int(80))]))
   fields.finish(fields.decode("port").required()).result() == Ok(Port(80))
@@ -1004,6 +1012,7 @@ expect Fields.of(Int(1)).nat("port").default(80).result()
 expect Decode.sequence.{x: Int(1).string(), y: Int(2).boolean()}.result()
   == Error(Unexpected("a string", Int(1)))
 
-# A path is written as the key would be, so it can be searched for.
+# A path is written in the same form as a key in a document, so you can search
+# for it.
 expect AtField("a b", AtIndex(0, AtField("c", UnknownField("d e")))).message()
   == "`\"a b\"[0].c`: unknown key `\"d e\"`"
