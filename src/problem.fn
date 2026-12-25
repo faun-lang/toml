@@ -24,6 +24,9 @@ ParseError : {problem: Problem, line: Nat, column: Nat}.(
 
   # Returns whether two errors are the same problem at the same place.
   equals : (ParseError, ParseError) -> Bool
+
+  # Returns the error as Faun writes a value. See `message` for its text.
+  inspect : ParseError -> Str
 )
 
 # What stopped parsing.
@@ -53,9 +56,14 @@ Problem : [
   message(NotUtf8) -> "invalid UTF-8"
   message(NumberTooBig) -> "number too big for a float"
   message(NestedTooDeep) -> "keys and arrays nested too deep"
+  expect Expected("a value").message() == "expected a value"
+  expect DuplicateKey("a.b").message() == "the key `a.b` is already defined"
 
   # Returns whether two problems are the same.
   equals : (Problem, Problem) -> Bool
+
+  # Returns the problem as Faun writes a value. See `message` for its text.
+  inspect : Problem -> Str
 )
 
 # Why parsing stopped, and the input from where it did, which says where.

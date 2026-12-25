@@ -41,12 +41,12 @@ back. The [documentation](https://faun-lang.github.io/toml/) lists the API.
 The time this library takes as a multiple of the time the
 [toml](https://docs.rs/toml) crate for Rust takes, so below 1 is faster.
 
-| Work                            | Time |
-| ------------------------------- | ---: |
-| Parse a lock file               | 0.34 |
-| Parse settings                  | 0.38 |
-| Parse and decode settings       | 0.72 |
-| Write settings                  | 0.93 |
+| Work                            |  Time |
+| ------------------------------- | ----: |
+| Parse a lock file               | 0.34x |
+| Parse settings                  | 0.38x |
+| Parse and decode settings       | 0.72x |
+| Write settings                  | 0.93x |
 
 The programs are in the
 [benchmarks](https://github.com/faun-lang/benchmarks) repository, in

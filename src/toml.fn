@@ -87,6 +87,9 @@ Toml : [
   # Bytes that are not UTF-8 are an error. See also `from_str`.
   from_utf8 : List(U8) -> Result(Toml, ParseError)
   from_utf8(bytes) -> parse_document(bytes).map_error(|stop| located(bytes, stop))
+  expect Toml.from_utf8(['a', '=', '1']) == Ok(Toml.table([("a", Int(1))]))
+  expect Toml.from_utf8(['#', 0xff]).map_error(.message())
+    == Error("invalid UTF-8 at line 1, column 2")
 
   # Parses a document and decodes it, or returns the `DecodeError` of either
   # step.
@@ -104,6 +107,8 @@ Toml : [
   decode_utf8 : (List(U8), Toml -> Decode(a)) -> Result(a, DecodeError)
   decode_utf8(bytes, decode) ->
     decode(from_utf8(bytes).map_error(InvalidToml)?).result()
+  expect Toml.decode_utf8(['a', '=', '1'], .table_of(Toml.nat))
+    == Ok(Map.of_list([("a", 1)]))
 
   # Writes a table as a document, with a `[header]` for each table inside it.
   #
@@ -214,11 +219,22 @@ Toml : [
   offset_date_time : Toml -> Decode(OffsetDateTime)
   offset_date_time(OffsetDateTime(found)) -> Decode.of(found)
   offset_date_time(value) -> unexpected("a date and time with an offset", value)
+  expect Toml.decode_str("a = 1979-05-27 07:32-08:00", .table_of(Toml.offset_date_time))
+    == Ok(Map.of_list([("a", {
+      date: {year: 1979, month: 5, day: 27},
+      time: {hour: 7, minute: 32, second: 0, nanosecond: 0},
+      offset_minutes: -480,
+    })]))
 
   # Decodes a date and time without an offset.
   local_date_time : Toml -> Decode(DateTime)
   local_date_time(LocalDateTime(found)) -> Decode.of(found)
   local_date_time(value) -> unexpected("a date and time without an offset", value)
+  expect Toml.decode_str("a = 1979-05-27 07:32", .table_of(Toml.local_date_time))
+    == Ok(Map.of_list([("a", {
+      date: {year: 1979, month: 5, day: 27},
+      time: {hour: 7, minute: 32, second: 0, nanosecond: 0},
+    })]))
 
   # Decodes a date without a time.
   local_date : Toml -> Decode(Date)
@@ -231,6 +247,8 @@ Toml : [
   local_time : Toml -> Decode(Time)
   local_time(LocalTime(found)) -> Decode.of(found)
   local_time(value) -> unexpected("a time", value)
+  expect Toml.decode_str("a = 07:32:00.5", .table_of(Toml.local_time))
+    == Ok(Map.of_list([("a", {hour: 7, minute: 32, second: 0, nanosecond: 500000000})]))
 
   # Decodes an array, each element by the same decoder.
   array : (Toml, Toml -> Decode(a)) -> Decode(List(a))
@@ -312,6 +330,9 @@ Toml : [
   equals : (Toml, Toml) -> Bool
   expect Toml.table([("a", Int(1)), ("b", Int(2))])
     == Toml.table([("b", Int(2)), ("a", Int(1))])
+
+  # Returns the value as Faun writes it. See `encode` for its TOML.
+  inspect : Toml -> Str
 )
 
 # Why decoding failed.
@@ -339,6 +360,9 @@ DecodeError : [
 
   # Returns whether two errors are the same.
   equals : (DecodeError, DecodeError) -> Bool
+
+  # Returns the error as Faun writes a value. See `message` for its text.
+  inspect : DecodeError -> Str
 )
 
 # A decoded value, or why decoding failed.
@@ -354,6 +378,11 @@ Decode(a) : [Decoded(a, List(Str)), Failed(DecodeError)].(
   of_result : Result(a, DecodeError) -> Decode(a)
   of_result(Ok(value)) -> of(value)
   of_result(Error(error)) -> Failed(error)
+  expect Decode.of_result(Toml.table([("a", Int(1))]).get("a")).result() == Ok(Int(1))
+  expect Toml.table([("a", Int(1))])
+    .table_of(|_| Decode.of_result(Error(InvalidValue("not used"))))
+    .result()
+    .map_error(.message()) == Error("`a`: not used")
 
   # Returns the decoded value, or why decoding failed.
   result : Decode(a) -> Result(a, DecodeError)
@@ -422,14 +451,24 @@ Fields : Result(Map(Str, Toml), DecodeError).(
       Ok(key) then Failed(UnknownField(key))
       Error(Missing) then Decode.of(value)
     )
-  expect port_of(Toml.table([("port", Int(80))])).result() == Ok(80)
-  expect port_of(Toml.table([("prot", Int(80))])).result() == Error(UnknownField("prot"))
+  expect (
+    fields = Fields.of(Toml.table([("port", Int(80))]))
+    fields.finish(fields.nat("port").default(443)).result() == Ok(80)
+  )
+  expect (
+    fields = Fields.of(Toml.table([("prot", Int(80))]))
+    fields.finish(fields.nat("port").default(443)).result() == Error(UnknownField("prot"))
+  )
 
   # Returns the decode, and accepts keys that it did not read.
   finish_loose : (Fields, Decode(a)) -> Decode(a)
   finish_loose(Fields(Error(error)), _) -> Failed(error)
   finish_loose(_, Failed(error)) -> Failed(error)
   finish_loose(_, Decoded(value, _)) -> Decode.of(value)
+  expect (
+    fields = Fields.of(Toml.table([("prot", Int(80))]))
+    fields.finish_loose(fields.nat("port").default(443)).result() == Ok(443)
+  )
 
   # Reads a key by any decoder, as `fields.field("day", Toml.local_date)`.
   field : (Fields, Str, Toml -> Decode(a)) -> Field(a)
@@ -441,6 +480,10 @@ Fields : Result(Map(Str, Toml), DecodeError).(
       Error(error) then Rejected(AtField(key, error))
     )
   )
+
+  # Reads a key by the `from_toml` of the type it is decoded to.
+  decode : (Fields, Str) -> Field(a) where a.from_toml : Toml -> Decode(a)
+  decode(fields, key) -> field(fields, key, |value| a.from_toml(value))
 
   # Reads a key as an array, each element by the same decoder.
   array : (Fields, Str, Toml -> Decode(a)) -> Field(List(a))
@@ -915,7 +958,6 @@ expect stops("[a", Expected("`]`"), 1, 3) & stops("[[a]", Expected("`]]`"), 1, 4
 expect stops("a = [1 2]", Expected("`,` or `]`"), 1, 8)
 expect stops("a = {b = 1", Expected("`,` or `}`"), 1, 11)
 expect stops("é = 1", Expected("a key"), 1, 1) & stops("a = \"é\" x", Expected("the end of the line"), 1, 9)
-expect Toml.from_utf8(['#', 0xff]).map_error(.problem()) == Error(NotUtf8)
 expect Toml.from_utf8([0xef, 0xbb, 0xbf, 'a', '=', '1']) == Ok(Toml.table([("a", Int(1))]))
 
 nested : Nat -> Str
@@ -943,17 +985,20 @@ expect Toml.table([("a", Array(List.repeat(String("0123456789"), 6)))]).encode()
 expect Toml.table([("a b", Array([])), ("", Toml.table([]))]).encode()
   == "\"a b\" = []\n\n[\"\"]\n"
 
-port_of : Toml -> Decode(Nat)
-port_of(value) -> (
-  fields = Fields.of(value)
-  fields.finish(fields.nat("port").default(8080))
+Port : Nat.(
+  from_toml : Toml -> Decode(Port)
+  from_toml(value) -> value.nat().map(Port)
+
+  equals : (Port, Port) -> Bool
 )
 
-expect port_of(Int(1)).result() == Error(Unexpected("a table", Int(1)))
+# A type's own decoder is found by the type.
 expect (
-  fields = Fields.of(Toml.table([("port", Int(1)), ("x", Int(2))]))
-  fields.finish_loose(fields.nat("port").required()).result() == Ok(1)
+  fields = Fields.of(Toml.table([("port", Int(80))]))
+  fields.finish(fields.decode("port").required()).result() == Ok(Port(80))
 )
+expect Fields.of(Int(1)).nat("port").default(80).result()
+  == Error(Unexpected("a table", Int(1)))
 
 # The first of several errors is reported, in the order of the fields.
 expect Decode.sequence.{x: Int(1).string(), y: Int(2).boolean()}.result()
