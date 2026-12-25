@@ -43,14 +43,14 @@ The time this library takes as a multiple of the time the
 
 | Work                            |  Time |
 | ------------------------------- | ----: |
-| Parse a lock file               | 0.34x |
-| Parse settings                  | 0.38x |
-| Parse and decode settings       | 0.72x |
-| Write settings                  | 0.93x |
+| Parse a lock file               | 0.42x |
+| Parse settings                  | 0.47x |
+| Parse and decode settings       | 0.90x |
+| Write settings                  |  1.1x |
 
 The programs are in the
 [benchmarks](https://github.com/faun-lang/benchmarks) repository, in
-`libraries/toml`.
+`libraries/toml`. Rust is built with link-time optimization.
 
 ## How to add to your project
 
