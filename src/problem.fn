@@ -1,16 +1,16 @@
-# Why a text is not TOML, and where.
+# The errors from parsing a document, with their positions.
 
 export {ParseError, Problem.*, Stop, Parsed, stopped, located}
 
-# Why parsing stopped, and the line and column where it did.
+# The reason that parsing stopped, with its line and column.
 ParseError : {problem: Problem, line: Nat, column: Nat}.(
-  # Describes the problem and where it is, as
+  # Describes the problem with its line and column, such as
   # `expected a value at line 1, column 5`.
   message : ParseError -> Str
   message(ParseError({problem, line, column})) ->
     "${problem.message()} at line ${line}, column ${column}"
 
-  # Returns what stopped parsing.
+  # Returns the problem that stopped parsing.
   problem : ParseError -> Problem
   problem(error) -> error.problem
 
@@ -25,15 +25,15 @@ ParseError : {problem: Problem, line: Nat, column: Nat}.(
   # Returns whether two errors are the same problem at the same place.
   equals : (ParseError, ParseError) -> Bool
 
-  # Returns the error as Faun writes a value. See `message` for its text.
+  # Returns the error as Faun source. `message` describes it in words.
   inspect : ParseError -> Str
 )
 
-# What stopped parsing.
+# The reason that parsing stopped.
 #
-# `Expected` names what the grammar allows there. `DuplicateKey` has the key as
-# it was written, and also covers a key that would add to a value that is
-# already complete, such as an inline table.
+# `Expected` holds a description of the expected syntax. `DuplicateKey` holds
+# the whole key, including any dots. It also covers a key that would add to a
+# value that is already complete, such as an inline table.
 Problem : [
   Expected(Str),
   DuplicateKey(Str),
@@ -62,21 +62,22 @@ Problem : [
   # Returns whether two problems are the same.
   equals : (Problem, Problem) -> Bool
 
-  # Returns the problem as Faun writes a value. See `message` for its text.
+  # Returns the problem as Faun source. `message` describes it in words.
   inspect : Problem -> Str
 )
 
-# Why parsing stopped, and the input from where it did, which says where.
+# The reason that parsing stopped, and the input left at that point, which gives
+# the position.
 Stop = (Problem, List(U8))
 
-# What was read, and the input after it.
+# The value read, and the input after it.
 Parsed(a) = Result((a, List(U8)), Stop)
 
 stopped : (Str, List(U8)) -> Result(_, Stop)
 stopped(name, at) -> Error((Expected(name), at))
 
-# The problem placed in the input where `rest` begins. A column counts
-# characters, so the later bytes of one in UTF-8 are left out.
+# The error for the problem at the point in the input where `rest` begins. A
+# column counts characters, so UTF-8 continuation bytes are left out.
 located : (List(U8), Stop) -> ParseError
 located(input, (problem, rest)) -> (
   read = input.keep(input.size() - rest.size())

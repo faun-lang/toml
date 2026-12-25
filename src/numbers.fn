@@ -33,8 +33,8 @@ read_in_base(base, text) -> (
   Ok(Whole(Int.of_nat(value)))
 )
 
-# The value of a digit in bases up to 16. Any other byte has one too large for
-# them all.
+# The value of a digit in bases up to 16. Any other byte gives 16, which is too
+# large for every base.
 digit_value : U8 -> Nat
 digit_value(byte is '0'..'9') -> byte.to_nat() - '0'
 digit_value(byte is 'a'..'f') -> byte.to_nat() - 'a' + 10

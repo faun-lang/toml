@@ -1,4 +1,4 @@
-# TOML's strings and keys, and what lies between tokens.
+# TOML's strings and keys, and the spaces, comments and line ends around them.
 
 import problem {Problem.*, Stop, Parsed, stopped}
 
@@ -28,7 +28,7 @@ read_short(['"', *rest]) -> (
 )
 read_short(at) -> stopped("a string", at)
 
-# The rest of a `"` string, `before` being its bytes so far.
+# The rest of a `"` string. `before` holds its bytes so far.
 read_basic : (List(U8), List(U8)) -> Parsed(Str)
 read_basic(at is ['"', *rest], before) -> Ok((text_of(before, at)?, rest))
 read_basic(at is ['\\', *rest], before) -> (
@@ -41,8 +41,9 @@ read_basic(text, before) -> (
   read_basic(after, before.concat(text.keep(text.size() - after.size())))
 )
 
-# The rest of a string between three quotes, `before` being its bytes so far.
-# One or two quotes are text, also just before the three that end it.
+# The rest of a string between three quotes. `before` holds its bytes so far.
+# One or two quotes in a row are text, even just before the three that end the
+# string.
 read_long : (List(U8), List(U8), U8) -> Parsed(Str)
 read_long(at is [a, b, c, *rest], before, quote)
   if a == quote & b == quote & c == quote then (
@@ -69,7 +70,7 @@ read_long(text, before, quote) -> (
   read_long(after, before.concat(text.keep(text.size() - after.size())), quote)
 )
 
-# Why a string stopped before its closing quote.
+# The error for a string that stopped before its closing quote.
 unclosed : (List(U8), Str) -> Result(_, Stop)
 unclosed(at is [byte, *_], _) if byte != '\n' & byte != '\r' then
   Error((ControlCharacter, at))
@@ -78,15 +79,16 @@ unclosed(at, quote) -> stopped(quote, at)
 text_of : (List(U8), List(U8)) -> Result(Str, Stop)
 text_of(bytes, at) -> Str.from_utf8(bytes).set_error((NotUtf8, at))
 
-# A byte that stands for itself in a string or a comment, quotes aside.
+# Returns whether a byte is allowed in a comment, or in a string that has no
+# escapes. The callers check for quotes and backslashes.
 is_plain : U8 -> Bool
 is_plain(byte) -> (byte >= 32 & byte != 127) | byte == '\t'
 
 is_basic : U8 -> Bool
 is_basic(byte) -> byte != '"' & byte != '\\' & is_plain(byte)
 
-# The input after a backslash's spaces, the line's end and all the space and
-# empty lines that follow.
+# The input after a backslash at the end of a line. It skips any spaces, the
+# line end, and all the spaces and empty lines that follow.
 after_line_end : List(U8) -> Result(List(U8), [Missing])
 after_line_end(text) -> skip_spaces(text) is (
   (['\n', *rest] | ['\r', '\n', *rest]) then Ok(after_blanks(rest))
@@ -100,7 +102,7 @@ after_newline : List(U8) -> List(U8)
 after_newline(['\n', *rest] | ['\r', '\n', *rest]) -> rest
 after_newline(text) -> text
 
-# The character that a backslash before these bytes begins.
+# The character of an escape, from the bytes after its backslash.
 read_escape : List(U8) -> Result((Nat, List(U8)), [Unknown])
 read_escape(['"', *rest]) -> Ok(('"', rest))
 read_escape(['\\', *rest]) -> Ok(('\\', rest))
@@ -168,7 +170,7 @@ read_name(text) -> (
   Ok((text_of(text.keep(text.size() - rest.size()), text)?, rest))
 )
 
-# A byte of a key that needs no quotes.
+# Returns whether a byte can be in a key without quotes.
 is_bare : U8 -> Bool
 is_bare(byte) ->
   byte.is_ascii_letter() | byte.is_ascii_digit() | byte == '-' | byte == '_'
@@ -225,7 +227,7 @@ escape(byte)
 hex_digit : U8 -> U8
 hex_digit(value) -> if value < 10 then '0' + value else 'a' + value - 10
 
-# The text, then the name, in quotes unless it can do without.
+# The text, then the name, in quotes if it needs them.
 write_key : (Str, Str) -> Str
 write_key(text, name) ->
   if !name.is_empty() & name.to_utf8().all(is_bare) then text.concat(name)

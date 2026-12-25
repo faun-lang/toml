@@ -74,7 +74,7 @@ read_time([h1, h2, ':', m1, m2, *rest]) -> (
 )
 read_time(_) -> Error(Malformed)
 
-# Digits past the ninth are cut off, as TOML says, and not rounded.
+# Digits past the ninth are cut off without rounding, as TOML requires.
 read_fraction : List(U8) -> Result((Nat, List(U8)), [Malformed])
 read_fraction(['.', *rest]) -> (
   digits = rest.keep_while(.is_ascii_digit())
@@ -154,7 +154,7 @@ timestamp_of({date, time: {hour, minute, second, nanosecond}, offset_minutes}) -
   Timestamp.of_unix_nanoseconds(seconds * 1000000000 + Int.of_nat(nanosecond))
 )
 
-# The moment as clocks at UTC show it.
+# The date and time of a moment in UTC.
 of_timestamp : Timestamp -> OffsetDateTime
 of_timestamp(at) -> (
   seconds = at.to_unix_nanoseconds() / 1000000000
