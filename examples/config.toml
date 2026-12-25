@@ -1,0 +1,10 @@
+title = "Shop"
+level = "verbose"
+
+[[servers]]
+host = "a.shop.example"
+tags = ["web", "primary"]
+
+[[servers]]
+host = "b.shop.example"
+port = 8443

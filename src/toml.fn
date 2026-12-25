@@ -1,0 +1,964 @@
+# TOML 1.1: text parsed into a `Toml` tree, a tree written as text, and a tree
+# decoded into types of your own.
+#
+# ```ruby
+# Server : {host: Str, port: U16}
+#
+# server : Toml -> Decode(Server)
+# server(value) -> (
+#   fields = Fields.of(value)
+#   fields.finish(Decode.sequence.{
+#     host: fields.string("host").required(),
+#     port: fields.u16("port").default(8080),
+#   }).map(Server)
+# )
+# ```
+#
+# `Toml.decode_str(text, server)` then returns a `Server`, or an error that says
+# what is wrong and where.
+
+package {}
+
+import faun {Timestamp}
+import problem {ParseError, Problem.*, Stop, Parsed, stopped, located}
+import times {
+  Date, Time, DateTime, OffsetDateTime, Moment.*,
+  read_moment, write_date, write_time, write_date_time, write_offset_date_time,
+  timestamp_of, of_timestamp: date_time_of,
+}
+import numbers {Number.*, read_number, write_float}
+import strings {
+  read_string, read_key, write_string, write_key, write_path,
+  skip_spaces, skip_lines, end_line,
+}
+
+export {
+  # Documents
+  Toml.*,
+  Date,
+  Time,
+  DateTime,
+  OffsetDateTime,
+  # Decoding
+  Fields,
+  Field,
+  Decode,
+  # Errors
+  DecodeError.*,
+  ParseError,
+  Problem.*,
+}
+
+# A TOML value. A document is a `Table`.
+#
+# An integer can have any size, though many other programs accept only those
+# that fit in 64 bits. A table keeps the order its keys were written in, which
+# `equals` ignores. The four kinds of date and time are plain records, which
+# need not be of a day that exists unless `from_str` returned them.
+Toml : [
+  String(Str),
+  Int(Int),
+  Float(F64),
+  Bool(Bool),
+  OffsetDateTime(OffsetDateTime),
+  LocalDateTime(DateTime),
+  LocalDate(Date),
+  LocalTime(Time),
+  Array(List(Toml)),
+  Table(Map(Str, Toml)),
+].(
+  # Parses a document into a `Table`, or returns a `ParseError` that says what
+  # is wrong and where.
+  #
+  # Decimals of a second after the ninth are cut off. Keys and arrays may nest
+  # 256 deep.
+  from_str : Str -> Result(Toml, ParseError)
+  from_str(text) -> from_utf8(text.to_utf8())
+  expect Toml.from_str("port = 80") == Ok(Toml.table([("port", Int(80))]))
+  expect Toml.from_str("[a]\nb.c = true")
+    == Ok(Toml.table([("a", Toml.table([("b", Toml.table([("c", Bool(True))]))]))]))
+  expect Toml.from_str("port = ").map_error(.message())
+    == Error("expected a value at line 1, column 8")
+  expect Toml.from_str("a = 1\na = 2").map_error(.message())
+    == Error("the key `a` is already defined at line 2, column 1")
+
+  # Parses a document from its UTF-8 bytes, as a file has them.
+  #
+  # Bytes that are not UTF-8 are an error. See also `from_str`.
+  from_utf8 : List(U8) -> Result(Toml, ParseError)
+  from_utf8(bytes) -> parse_document(bytes).map_error(|stop| located(bytes, stop))
+
+  # Parses a document and decodes it, or returns the `DecodeError` of either
+  # step.
+  decode_str : (Str, Toml -> Decode(a)) -> Result(a, DecodeError)
+  decode_str(text, decode) -> decode_utf8(text.to_utf8(), decode)
+  expect Toml.decode_str("a = 1\nb = 2", .table_of(Toml.nat))
+    == Ok(Map.of_list([("a", 1), ("b", 2)]))
+  expect Toml.decode_str("a = 1\nb = \"2\"", .table_of(Toml.nat)).map_error(.message())
+    == Error("`b`: expected a natural number, found a string")
+  expect Toml.decode_str("a = ", .table_of(Toml.nat)).map_error(.message())
+    == Error("expected a value at line 1, column 5")
+
+  # Parses a document from its UTF-8 bytes and decodes it, as `decode_str`
+  # does.
+  decode_utf8 : (List(U8), Toml -> Decode(a)) -> Result(a, DecodeError)
+  decode_utf8(bytes, decode) ->
+    decode(from_utf8(bytes).map_error(InvalidToml)?).result()
+
+  # Writes a table as a document, with a `[header]` for each table inside it.
+  #
+  # Any other value is written as it is after a `=`. Keys keep their order, but
+  # those with a header follow those without. A date that does not exist is
+  # written as it is, and `from_str` rejects it.
+  encode : Toml -> Str
+  encode(Table(entries)) -> write_document(entries)
+  encode(value) -> write_value("", value)
+  expect Toml.table([("a", Int(1)), ("b", Toml.table([("c", Bool(True))]))]).encode()
+    == "a = 1\n\n[b]\nc = true\n"
+  expect Array([Int(1), String("x")]).encode() == "[1, \"x\"]"
+
+  # Returns the value of a key in a table, or `Error(MissingField)` when there
+  # is none.
+  #
+  # The key is one name, so a dot in it is an ordinary character. A value that
+  # is not a table fails with `Unexpected`. See also `at`.
+  get : (Toml, Str) -> Result(Toml, DecodeError)
+  get(Table(entries), key) -> entries.get(key).set_error(MissingField(key))
+  get(value, _) -> Error(Unexpected("a table", value))
+  expect Toml.table([("a", Int(1))]).get("a") == Ok(Int(1))
+  expect Toml.table([("a", Int(1))]).get("b") == Error(MissingField("b"))
+  expect Toml.from_str("a.b = 2").map(|found| found.get("a").try_map(.get("b")))
+    == Ok(Ok(Int(2)))
+
+  # Returns an array's element at an index counted from zero, or
+  # `Error(MissingIndex)` when the index is past the end.
+  #
+  # A value that is not an array fails with `Unexpected`. See also `get`.
+  at : (Toml, Nat) -> Result(Toml, DecodeError)
+  at(Array(values), index) -> values.get(index).set_error(MissingIndex(index))
+  at(value, _) -> Error(Unexpected("an array", value))
+  expect Array([Int(5), Int(6)]).at(1) == Ok(Int(6))
+  expect Array([Int(5)]).at(1) == Error(MissingIndex(1))
+
+  # Decodes a string.
+  string : Toml -> Decode(Str)
+  string(String(text)) -> Decode.of(text)
+  string(value) -> unexpected("a string", value)
+  expect String("hi").string().result() == Ok("hi")
+  expect Int(1).string().result() == Error(Unexpected("a string", Int(1)))
+
+  # Decodes `true` or `false`.
+  boolean : Toml -> Decode(Bool)
+  boolean(Bool(found)) -> Decode.of(found)
+  boolean(value) -> unexpected("a boolean", value)
+
+  # Decodes an integer.
+  #
+  # A float is not an integer, even `1.0`.
+  int : Toml -> Decode(Int)
+  int(Int(number)) -> Decode.of(number)
+  int(value) -> unexpected("an integer", value)
+  expect Int(-3).int().result() == Ok(-3)
+  expect Float(1.0).int().result().is_error()
+
+  # Decodes an integer that is not negative.
+  nat : Toml -> Decode(Nat)
+  nat(value) -> natural(value, "a natural number", Ok)
+  expect Int(3).nat().result() == Ok(3)
+  expect Int(-3).nat().result().map_error(.message())
+    == Error("expected a natural number, found -3")
+
+  # Decodes an integer that fits in a `U8`.
+  u8 : Toml -> Decode(U8)
+  u8(value) -> natural(value, "an integer from 0 to 255", U8.from_nat)
+  expect Int(255).u8().result() == Ok(255)
+  expect Int(256).u8().result().map_error(.message())
+    == Error("expected an integer from 0 to 255, found 256")
+
+  # Decodes an integer that fits in a `U16`, such as a port.
+  u16 : Toml -> Decode(U16)
+  u16(value) -> natural(value, "an integer from 0 to 65535", U16.from_nat)
+
+  # Decodes an integer that fits in a `U32`.
+  u32 : Toml -> Decode(U32)
+  u32(value) -> natural(value, "an integer from 0 to 4294967295", U32.from_nat)
+
+  # Decodes an integer that fits in a `U64`.
+  u64 : Toml -> Decode(U64)
+  u64(value) -> natural(value, "an integer from 0 to 18446744073709551615", U64.from_nat)
+
+  # Decodes a float, or an integer as the nearest `F64`.
+  f64 : Toml -> Decode(F64)
+  f64(Float(number)) -> Decode.of(number)
+  f64(Int(number)) -> (
+    size = F64.round_of_nat(number.abs())
+    Decode.of(if number.is_negative() then -size else size)
+  )
+  f64(value) -> unexpected("a number", value)
+  expect Float(0.5).f64().result() == Ok(0.5)
+  expect Int(-2).f64().result() == Ok(-2.0)
+
+  # Decodes a date and time with an offset from UTC as a `Timestamp`.
+  #
+  # A leap second becomes the second after it. See also `of_timestamp`.
+  timestamp : Toml -> Decode(Timestamp)
+  timestamp(value) -> offset_date_time(value).map(timestamp_of)
+  expect Toml.decode_str("a = 1970-01-01T01:00:05+01:00", .table_of(Toml.timestamp))
+    == Ok(Map.of_list([("a", Timestamp.of_unix_seconds(5))]))
+  expect Toml.decode_str("a = 1970-01-01", .table_of(Toml.timestamp)).map_error(.message())
+    == Error("`a`: expected a date and time with an offset, found a date")
+
+  # Decodes a date and time with an offset from UTC, keeping the offset.
+  #
+  # See also `timestamp`.
+  offset_date_time : Toml -> Decode(OffsetDateTime)
+  offset_date_time(OffsetDateTime(found)) -> Decode.of(found)
+  offset_date_time(value) -> unexpected("a date and time with an offset", value)
+
+  # Decodes a date and time without an offset.
+  local_date_time : Toml -> Decode(DateTime)
+  local_date_time(LocalDateTime(found)) -> Decode.of(found)
+  local_date_time(value) -> unexpected("a date and time without an offset", value)
+
+  # Decodes a date without a time.
+  local_date : Toml -> Decode(Date)
+  local_date(LocalDate(found)) -> Decode.of(found)
+  local_date(value) -> unexpected("a date", value)
+  expect Toml.decode_str("a = 1979-05-27", .table_of(Toml.local_date))
+    == Ok(Map.of_list([("a", {year: 1979, month: 5, day: 27})]))
+
+  # Decodes a time without a date.
+  local_time : Toml -> Decode(Time)
+  local_time(LocalTime(found)) -> Decode.of(found)
+  local_time(value) -> unexpected("a time", value)
+
+  # Decodes an array, each element by the same decoder.
+  array : (Toml, Toml -> Decode(a)) -> Decode(List(a))
+  array(Array(values), decode) -> Decode.of_result(
+    values.with_index().try_map(|(index, value)|
+      decode(value).result().map_error(|error| AtIndex(index, error))
+    )
+  )
+  array(value, _) -> unexpected("an array", value)
+  expect Array([Int(1), Int(2)]).array(Toml.nat).result() == Ok([1, 2])
+  expect Array([Int(1), Bool(True)]).array(Toml.nat).result().map_error(.message())
+    == Error("`[1]`: expected a natural number, found a boolean")
+
+  # Decodes a table whose keys are data, each value by the same decoder.
+  #
+  # See also `Fields`, for a table whose keys are known.
+  table_of : (Toml, Toml -> Decode(a)) -> Decode(Map(Str, a))
+  table_of(Table(entries), decode) -> Decode.of_result(
+    entries
+      .to_list()
+      .try_map(|(key, value)| (
+        found = decode(value).result().map_error(|error| AtField(key, error))?
+        Ok((key, found))
+      ))
+      .map(Map.of_list)
+  )
+  table_of(value, _) -> unexpected("a table", value)
+  expect Toml.table([("a", Int(1))]).table_of(Toml.nat).result()
+    == Ok(Map.of_list([("a", 1)]))
+
+  # Returns a string.
+  of_str : Str -> Toml
+  of_str(text) -> String(text)
+
+  # Returns `true` or `false`.
+  of_bool : Bool -> Toml
+  of_bool(flag) -> Bool(flag)
+
+  # Returns an integer.
+  of_int : Int -> Toml
+  of_int(number) -> Int(number)
+
+  # Returns an integer.
+  of_nat : Nat -> Toml
+  of_nat(number) -> Int(Int.of_nat(number))
+
+  # Returns a float, which may be infinite or not a number.
+  of_f64 : F64 -> Toml
+  of_f64(number) -> Float(number)
+  expect Toml.of_f64(1.0).encode() == "1.0" & Toml.of_f64(-F64.infinity).encode() == "-inf"
+
+  # Returns the date and time of a moment in UTC.
+  #
+  # TOML has only the years 0 to 9999. See also `timestamp`.
+  of_timestamp : Timestamp -> Toml
+  of_timestamp(at) -> OffsetDateTime(date_time_of(at))
+  expect Toml.of_timestamp(Timestamp.unix_epoch).encode() == "1970-01-01T00:00:00Z"
+
+  # Returns an array of the values, each converted by a function.
+  of_list : (List(a), a -> Toml) -> Toml
+  of_list(values, convert) -> Array(values.map(convert))
+  expect Toml.of_list([1, 2], Toml.of_nat) == Array([Int(1), Int(2)])
+
+  # Returns a table of the entries, each value converted by a function.
+  of_map : (Map(Str, a), a -> Toml) -> Toml
+  of_map(entries, convert) -> Table(entries.map_values(convert))
+  expect Toml.of_map(Map.of_list([("a", 1)]), Toml.of_nat).encode() == "a = 1\n"
+
+  # Returns a table of the keys and their values, in the order given.
+  #
+  # The last value of a repeated key is kept.
+  table : List((Str, Toml)) -> Toml
+  table(entries) -> Table(Map.of_list(entries))
+  expect Toml.table([("a", Int(1)), ("b", Int(2))]).encode() == "a = 1\nb = 2\n"
+
+  # Returns whether two values are the same, whatever the order of keys.
+  #
+  # `1` and `1.0` differ, and so do one moment's times at two offsets.
+  equals : (Toml, Toml) -> Bool
+  expect Toml.table([("a", Int(1)), ("b", Int(2))])
+    == Toml.table([("b", Int(2)), ("a", Int(1))])
+)
+
+# Why decoding failed.
+#
+# `Unexpected` has what was expected and the value found. `AtField` and `AtIndex`
+# say where inside a table or an array an error is. Return `InvalidValue` with
+# a message of your own for a value your program cannot use.
+DecodeError : [
+  Unexpected(Str, Toml),
+  MissingField(Str),
+  MissingIndex(Nat),
+  UnknownField(Str),
+  InvalidValue(Str),
+  AtField(Str, DecodeError),
+  AtIndex(Nat, DecodeError),
+  InvalidToml(ParseError),
+].(
+  # Describes the error, after the key where it is.
+  message : DecodeError -> Str
+  message(error) -> describe_at(error, "")
+  expect AtField("servers", AtIndex(1, MissingField("port"))).message()
+    == "`servers[1]`: missing key `port`"
+  expect AtField("servers", AtIndex(1, AtField("port", InvalidValue("in use")))).message()
+    == "`servers[1].port`: in use"
+
+  # Returns whether two errors are the same.
+  equals : (DecodeError, DecodeError) -> Bool
+)
+
+# A decoded value, or why decoding failed.
+#
+# It also has the keys it read from a table, so that `Fields.finish` can reject
+# a key that nothing read.
+Decode(a) : [Decoded(a, List(Str)), Failed(DecodeError)].(
+  # Returns a value that is decoded already.
+  of : a -> Decode(a)
+  of(value) -> Decoded(value, [])
+
+  # Returns the result of code that is not a decoder as a decode.
+  of_result : Result(a, DecodeError) -> Decode(a)
+  of_result(Ok(value)) -> of(value)
+  of_result(Error(error)) -> Failed(error)
+
+  # Returns the decoded value, or why decoding failed.
+  result : Decode(a) -> Result(a, DecodeError)
+  result(Decoded(value, _)) -> Ok(value)
+  result(Failed(error)) -> Error(error)
+
+  # Combines two decodes, or fails as the first that failed.
+  #
+  # It builds a record a field at a time, as `Decode.sequence.{x: …, y: …}`.
+  sequence : (Decode(a), Decode(b), (a, b) -> c) -> Decode(c)
+  sequence(Failed(error), _, _) -> Failed(error)
+  sequence(_, Failed(error), _) -> Failed(error)
+  sequence(Decoded(x, read), Decoded(y, others), combine) ->
+    Decoded(combine(x, y), read.concat(others))
+  expect Decode.sequence.{x: Int(1).nat(), y: Int(2).nat()}.result() == Ok({x: 1, y: 2})
+
+  # Applies a function to the decoded value.
+  map : (Decode(a), a -> b) -> Decode(b)
+  map(Decoded(value, read), change) -> Decoded(change(value), read)
+  map(Failed(error), _) -> Failed(error)
+  expect Int(3).nat().map(|n| n + 1).result() == Ok(4)
+
+  # Continues with a decode chosen by the decoded value.
+  #
+  # Use it to check a value, or to read a key that says which others to expect.
+  try_map : (Decode(a), a -> Decode(b)) -> Decode(b)
+  try_map(Decoded(value, read), next) -> next(value) is (
+    Decoded(found, others) then Decoded(found, read.concat(others))
+    Failed(error) then Failed(error)
+  )
+  try_map(Failed(error), _) -> Failed(error)
+  expect String("7")
+    .string()
+    .try_map(|text|
+      Decode.of_result(Nat.from_str(text).set_error(InvalidValue("not a number")))
+    )
+    .result() == Ok(7)
+)
+
+# A table whose keys are known, to read by name.
+#
+# ```ruby
+# fields = Fields.of(value)
+# fields.finish(Decode.sequence.{
+#   host: fields.string("host").required(),
+#   port: fields.u16("port").default(8080),
+# })
+# ```
+Fields : Result(Map(Str, Toml), DecodeError).(
+  # Returns the fields of a table.
+  #
+  # For any other value, each read fails with `Unexpected`.
+  of : Toml -> Fields
+  of(Table(entries)) -> Fields(Ok(entries))
+  of(value) -> Fields(Error(Unexpected("a table", value)))
+
+  # Returns the decode, or fails with `UnknownField` when the table has a key
+  # that it did not read.
+  #
+  # This finds a misspelled key. See also `finish_loose`.
+  finish : (Fields, Decode(a)) -> Decode(a)
+  finish(Fields(Error(error)), _) -> Failed(error)
+  finish(_, Failed(error)) -> Failed(error)
+  finish(Fields(Ok(entries)), Decoded(value, read)) ->
+    entries.keys().find(|key| !read.contains(key)) is (
+      Ok(key) then Failed(UnknownField(key))
+      Error(Missing) then Decode.of(value)
+    )
+  expect port_of(Toml.table([("port", Int(80))])).result() == Ok(80)
+  expect port_of(Toml.table([("prot", Int(80))])).result() == Error(UnknownField("prot"))
+
+  # Returns the decode, and accepts keys that it did not read.
+  finish_loose : (Fields, Decode(a)) -> Decode(a)
+  finish_loose(Fields(Error(error)), _) -> Failed(error)
+  finish_loose(_, Failed(error)) -> Failed(error)
+  finish_loose(_, Decoded(value, _)) -> Decode.of(value)
+
+  # Reads a key by any decoder, as `fields.field("day", Toml.local_date)`.
+  field : (Fields, Str, Toml -> Decode(a)) -> Field(a)
+  field(Fields(Error(error)), _, _) -> Rejected(error)
+  field(Fields(Ok(entries)), key, decode) -> entries.get(key) is (
+    Error(Missing) then Absent(key)
+    Ok(value) then decode(value).result() is (
+      Ok(found) then Present(key, found)
+      Error(error) then Rejected(AtField(key, error))
+    )
+  )
+
+  # Reads a key as an array, each element by the same decoder.
+  array : (Fields, Str, Toml -> Decode(a)) -> Field(List(a))
+  array(fields, key, decode) -> field(fields, key, .array(decode))
+
+  # Reads a key as a string.
+  string : (Fields, Str) -> Field(Str)
+  string(fields, key) -> field(fields, key, Toml.string)
+
+  # Reads a key as a boolean.
+  boolean : (Fields, Str) -> Field(Bool)
+  boolean(fields, key) -> field(fields, key, Toml.boolean)
+
+  # Reads a key as an integer.
+  int : (Fields, Str) -> Field(Int)
+  int(fields, key) -> field(fields, key, Toml.int)
+
+  # Reads a key as an integer that is not negative.
+  nat : (Fields, Str) -> Field(Nat)
+  nat(fields, key) -> field(fields, key, Toml.nat)
+
+  # Reads a key as an integer that fits in a `U8`.
+  u8 : (Fields, Str) -> Field(U8)
+  u8(fields, key) -> field(fields, key, Toml.u8)
+
+  # Reads a key as an integer that fits in a `U16`.
+  u16 : (Fields, Str) -> Field(U16)
+  u16(fields, key) -> field(fields, key, Toml.u16)
+
+  # Reads a key as an integer that fits in a `U32`.
+  u32 : (Fields, Str) -> Field(U32)
+  u32(fields, key) -> field(fields, key, Toml.u32)
+
+  # Reads a key as an integer that fits in a `U64`.
+  u64 : (Fields, Str) -> Field(U64)
+  u64(fields, key) -> field(fields, key, Toml.u64)
+
+  # Reads a key as a number, rounding an integer to the nearest `F64`.
+  f64 : (Fields, Str) -> Field(F64)
+  f64(fields, key) -> field(fields, key, Toml.f64)
+
+  # Reads a key as a moment, written with its offset from UTC.
+  timestamp : (Fields, Str) -> Field(Timestamp)
+  timestamp(fields, key) -> field(fields, key, Toml.timestamp)
+)
+
+# What reading a key found. `required`, `default` and `optional` say what an
+# absent key means.
+Field(a) : [Present(Str, a), Absent(Str), Rejected(DecodeError)].(
+  # Returns the value, or fails with `MissingField` when the key is absent.
+  required : Field(a) -> Decode(a)
+  required(Present(key, value)) -> Decoded(value, [key])
+  required(Absent(key)) -> Failed(MissingField(key))
+  required(Rejected(error)) -> Failed(error)
+  expect Fields.of(Toml.table([])).nat("a").required().result()
+    == Error(MissingField("a"))
+
+  # Returns the value, or the given one when the key is absent.
+  default : (Field(a), a) -> Decode(a)
+  default(Present(key, value), _) -> Decoded(value, [key])
+  default(Absent(_), missing) -> Decode.of(missing)
+  default(Rejected(error), _) -> Failed(error)
+  expect Fields.of(Toml.table([])).nat("a").default(0).result() == Ok(0)
+  expect Fields.of(Toml.table([("a", Bool(True))])).nat("a").default(0).result().is_error()
+
+  # Returns the value as `Ok`, or `Error(Missing)` when the key is absent.
+  optional : Field(a) -> Decode(Result(a, [Missing]))
+  optional(Present(key, value)) -> Decoded(Ok(value), [key])
+  optional(Absent(_)) -> Decode.of(Error(Missing))
+  optional(Rejected(error)) -> Failed(error)
+  expect Fields.of(Toml.table([])).nat("a").optional().result() == Ok(Error(Missing))
+)
+
+# Decoding -----------------------------------------------------------------
+
+unexpected : (Str, Toml) -> Decode(_)
+unexpected(expected, found) -> Failed(Unexpected(expected, found))
+
+natural : (Toml, Str, Nat -> Result(a, e)) -> Decode(a)
+natural(value is Int(number), expected, convert) ->
+  Nat.from_int(number).set_error({}).try_map(|size| convert(size).set_error({})) is (
+    Ok(found) then Decode.of(found)
+    Error(_) then unexpected(expected, value)
+  )
+natural(value, expected, _) -> unexpected(expected, value)
+
+# The error's text, `path` being the key that leads to it.
+describe_at : (DecodeError, Str) -> Str
+describe_at(AtField(key, error), "") -> describe_at(error, write_key("", key))
+describe_at(AtField(key, error), path) -> describe_at(error, write_key("${path}.", key))
+describe_at(AtIndex(index, error), path) -> describe_at(error, "${path}[${index}]")
+describe_at(error, "") -> describe(error)
+describe_at(error, path) -> "`${path}`: ${describe(error)}"
+
+describe : DecodeError -> Str
+describe(Unexpected(expected, found)) -> "expected ${expected}, found ${kind_of(found)}"
+describe(MissingField(key)) -> "missing key `${write_path([key])}`"
+describe(MissingIndex(index)) -> "missing element ${index}"
+describe(UnknownField(key)) -> "unknown key `${write_path([key])}`"
+describe(InvalidValue(message)) -> message
+describe(InvalidToml(error)) -> error.message()
+describe(AtField(_, error) | AtIndex(_, error)) -> describe(error)
+
+# An integer is shown itself, since its size may be what is wrong.
+kind_of : Toml -> Str
+kind_of(String(_)) -> "a string"
+kind_of(Int(number)) -> "${number}"
+kind_of(Float(_)) -> "a float"
+kind_of(Bool(_)) -> "a boolean"
+kind_of(OffsetDateTime(_)) -> "a date and time with an offset"
+kind_of(LocalDateTime(_)) -> "a date and time without an offset"
+kind_of(LocalDate(_)) -> "a date"
+kind_of(LocalTime(_)) -> "a time"
+kind_of(Array(_)) -> "an array"
+kind_of(Table(_)) -> "a table"
+
+# Parsing ------------------------------------------------------------------
+
+# A table while a document is read. What wrote a table decides what may still
+# add to it, which a finished `Toml` does not say.
+Entries = Map(Str, Entry)
+
+Entry : [Complete(Toml), Open(Origin, Entries), Tables(List(Entries))]
+
+# What created a table: a longer header, `[a]` for `[a.b]`, a header of its own,
+# or a key with dots.
+Origin : [Implied, Header, Dotted]
+
+# How many keys and arrays may lead to a value. Each is a call, so this bounds
+# the stack that a document can use.
+deepest : Nat
+deepest = 256
+
+parse_document : List(U8) -> Result(Toml, Stop)
+parse_document(text) -> (
+  body = if text is [0xef, 0xbb, 0xbf, *after_mark] then after_mark else text
+  (entries, rest) = parse_pairs(body, Map.empty, deepest)?
+  Ok(Table(finished(parse_sections(rest, entries)?)))
+)
+
+# The headers and what follows each, from the first header on.
+parse_sections : (List(U8), Entries) -> Result(Entries, Stop)
+parse_sections([], root) -> Ok(root)
+parse_sections(['[', '[', *rest], root) -> parse_section(rest, OfArray, root)
+parse_sections(['[', *rest], root) -> parse_section(rest, OfTable, root)
+parse_sections(at, _) -> stopped("a key", at)
+
+# A section after the bracket or two that begin its header.
+parse_section : (List(U8), Section, Entries) -> Result(Entries, Stop)
+parse_section(text, section, root) -> (
+  start = skip_spaces(text)
+  (keys, after) = read_key(start)?
+  body = end_line(after_header(after, section)?)?
+  keys.size() < deepest else return Error((NestedTooDeep, start))
+  before = added_to(root, keys, entry_of(section, Map.empty)).set_error(
+    (DuplicateKey(write_path(keys)), start)
+  )?
+  (entries, rest) = parse_pairs(body, before, deepest - keys.size())?
+  parse_sections(rest, placed(root, keys, entry_of(section, entries)))
+)
+
+# What a header begins: a table, or one more table of an array.
+Section : [OfTable, OfArray]
+
+entry_of : (Section, Entries) -> Entry
+entry_of(OfTable, entries) -> Open(Header, entries)
+entry_of(OfArray, entries) -> Tables([entries])
+
+after_header : (List(U8), Section) -> Result(List(U8), Stop)
+after_header([']', ']', *rest], OfArray) -> Ok(rest)
+after_header(at, OfArray) -> stopped("`]]`", at)
+after_header([']', *rest], OfTable) -> Ok(rest)
+after_header(at, OfTable) -> stopped("`]`", at)
+
+# The pairs up to the next header, added to the entries.
+parse_pairs : (List(U8), Entries, Nat) -> Parsed(Entries)
+parse_pairs(text, entries, depth) -> skip_lines(text)? is (
+  rest is ([] | ['[', *_]) then Ok((entries, rest))
+  start then (
+    (read, after) = parse_pair(start, entries, depth)?
+    parse_pairs(end_line(after)?, read, depth)
+  )
+)
+
+parse_pair : (List(U8), Entries, Nat) -> Parsed(Entries)
+parse_pair(start, entries, depth) -> (
+  (keys, after) = read_key(start)?
+  after is ['=', *rest] else return stopped("`=`", after)
+  keys.size() <= depth else return Error((NestedTooDeep, start))
+  (value, end) = parse_value(skip_spaces(rest), depth - keys.size())?
+  added_to(entries, keys, Complete(value)).is_ok() else
+    return Error((DuplicateKey(write_path(keys)), start))
+  Ok((placed(entries, keys, Complete(value)), end))
+)
+
+# A value from its first byte. Keys and arrays in it nest up to `depth` deep.
+parse_value : (List(U8), Nat) -> Parsed(Toml)
+parse_value(text, depth) -> text is (
+  ['"' | '\'', *_] then (
+    (string, rest) = read_string(text)?
+    Ok((String(string), rest))
+  )
+  ['t', 'r', 'u', 'e', *rest] then Ok((Bool(True), rest))
+  ['f', 'a', 'l', 's', 'e', *rest] then Ok((Bool(False), rest))
+  ['[' | '{', *_] if depth == 0 then Error((NestedTooDeep, text))
+  ['[', *rest] then parse_array(rest, [], depth - 1)
+  ['{', *rest] then parse_inline_table(rest, Map.empty, depth)
+  ['0'..'9' | '+' | '-' | 'i' | 'n', *_] then parse_scalar(text)
+  _ then stopped("a value", text)
+)
+
+# The rest of an array, `values` being those before it.
+parse_array : (List(U8), List(Toml), Nat) -> Parsed(Toml)
+parse_array(text, values, depth) -> skip_lines(text)? is (
+  [']', *rest] then Ok((Array(values), rest))
+  start then (
+    (value, after) = parse_value(start, depth)?
+    read = values.append(value)
+    skip_lines(after)? is (
+      [',', *rest] then parse_array(rest, read, depth)
+      [']', *rest] then Ok((Array(read), rest))
+      at then stopped("`,` or `]`", at)
+    )
+  )
+)
+
+# The rest of an inline table, `entries` being those before it.
+parse_inline_table : (List(U8), Entries, Nat) -> Parsed(Toml)
+parse_inline_table(text, entries, depth) -> skip_lines(text)? is (
+  ['}', *rest] then Ok((Table(finished(entries)), rest))
+  start then (
+    (read, after) = parse_pair(start, entries, depth)?
+    skip_lines(after)? is (
+      [',', *rest] then parse_inline_table(rest, read, depth)
+      ['}', *rest] then Ok((Table(finished(read)), rest))
+      at then stopped("`,` or `}`", at)
+    )
+  )
+)
+
+# A number, a date or a time.
+parse_scalar : List(U8) -> Parsed(Toml)
+parse_scalar(start) -> (
+  text = scalar_text(start)
+  rest = start.drop(text.size())
+  if text is ([_, _, _, _, '-', *_] | [_, _, ':', *_]) & is_digit_first(text) then (
+    moment = read_moment(text).set_error((InvalidDateTime, start))?
+    Ok((of_moment(moment), rest))
+  )
+  else read_number(text) is (
+    Ok(Whole(number)) then Ok((Int(number), rest))
+    Ok(Fractional(number)) then Ok((Float(number), rest))
+    Error(TooBig) then Error((NumberTooBig, start))
+    Error(Malformed) then Error((InvalidNumber, start))
+  )
+)
+
+# A date and its time may have a space between them.
+scalar_text : List(U8) -> List(U8)
+scalar_text(start) -> (
+  text = start.keep_while(is_scalar)
+  text is [_, _, _, _, '-', _, _, '-', _, _] else return text
+  start.drop(10) is [' ', '0'..'9', *clock] else return text
+  start.keep(12 + clock.keep_while(is_scalar).size())
+)
+
+is_scalar : U8 -> Bool
+is_scalar(byte) -> byte.is_ascii_letter() | byte.is_ascii_digit()
+  | byte is ('+' | '-' | '.' | ':' | '_')
+
+is_digit_first : List(U8) -> Bool
+is_digit_first(text) -> text is ['0'..'9', *_]
+
+of_moment : Moment -> Toml
+of_moment(OnDate(date)) -> LocalDate(date)
+of_moment(AtTime(time)) -> LocalTime(time)
+of_moment(Local(both)) -> LocalDateTime(both)
+of_moment(Fixed(both)) -> OffsetDateTime(both)
+
+# The entries that an entry at the key would add to, which are none for a new
+# one. An error where the document has already given the key another meaning.
+added_to : (Entries, List(Str), Entry) -> Result(Entries, [Taken])
+added_to(_, [], _) -> Ok(Map.empty)
+added_to(entries, [key, *rest], new) -> entries.get(key) is (
+  Error(Missing) then Ok(Map.empty)
+  Ok(old) if rest.is_empty() then (old, new) is (
+    (Open(Implied, inner), Open(Header, _)) then Ok(inner)
+    (Tables(_), Tables(_)) then Ok(Map.empty)
+    _ then Error(Taken)
+  )
+  Ok(old) then added_to(inner_entries(old, new)?, rest, new)
+)
+
+# The table that a longer key goes through. A header goes through any table that
+# is open and the last of an array's, and a key with dots only through tables
+# that such keys created.
+inner_entries : (Entry, Entry) -> Result(Entries, [Taken])
+inner_entries(Open(Dotted, inner), _) -> Ok(inner)
+inner_entries(_, Complete(_)) -> Error(Taken)
+inner_entries(Open(_, inner), _) -> Ok(inner)
+inner_entries(Tables([*_, last]), _) -> Ok(last)
+inner_entries(_, _) -> Error(Taken)
+
+# The entries with one at the key, which `added_to` accepted.
+placed : (Entries, List(Str), Entry) -> Entries
+placed(entries, [], _) -> entries
+placed(entries, [key], Tables(new)) -> entries.update_or(key, Tables([]), |old|
+  old is (
+    Tables(tables) then Tables(tables.concat(new))
+    other then other
+  )
+)
+placed(entries, [key], new) -> entries.insert(key, new)
+placed(entries, [key, *rest], new) -> (
+  origin = if new is Complete(_) then Dotted else Implied
+  entries.update_or(key, Open(origin, Map.empty), |old| old is (
+    Open(kept, inner) then Open(kept, placed(inner, rest, new))
+    Tables([*before, last]) then Tables(before.append(placed(last, rest, new)))
+    other then other
+  ))
+)
+
+finished : Entries -> Map(Str, Toml)
+finished(entries) -> entries.map_values(finished_entry)
+
+finished_entry : Entry -> Toml
+finished_entry(Complete(value)) -> value
+finished_entry(Open(_, entries)) -> Table(finished(entries))
+finished_entry(Tables(tables)) -> Array(tables.map(|entries| Table(finished(entries))))
+
+# Writing ------------------------------------------------------------------
+
+write_document : Map(Str, Toml) -> Str
+write_document(entries) -> write_sections(write_pairs("", entries), entries, [])
+
+# The text, then the entries that need no header.
+write_pairs : (Str, Map(Str, Toml)) -> Str
+write_pairs(text, entries) -> entries.fold(text, |written, key, value|
+  if has_header(value) then written
+  else write_wide(write_key(written, key).concat(" = "), value).concat("\n")
+)
+
+# The text, then the tables among the entries, each after its header.
+write_sections : (Str, Map(Str, Toml), List(Str)) -> Str
+write_sections(text, entries, path) -> entries.fold(text, |written, key, value| (
+  keys = path.append(key)
+  value is (
+    Table(inner) then (
+      headed = if needs_header(inner) then write_header(written, "[", keys, "]") else written
+      write_sections(write_pairs(headed, inner), inner, keys)
+    )
+    Array(tables) if has_header(value) then tables.fold(written, |before, table| (
+      inner = table is (
+        Table(found) then found
+        _ then Map.empty
+      )
+      headed = write_header(before, "[[", keys, "]]")
+      write_sections(write_pairs(headed, inner), inner, keys)
+    ))
+    _ then written
+  )
+))
+
+write_header : (Str, Str, List(Str), Str) -> Str
+write_header(text, open, keys, close) -> (
+  gap = if text.is_empty() then "" else "\n"
+  text.concat(gap).concat(open).concat(write_path(keys)).concat(close).concat("\n")
+)
+
+has_header : Toml -> Bool
+has_header(Table(_)) -> True
+has_header(Array([first, *rest])) -> [first, *rest].all(|value| value is Table(_))
+has_header(_) -> False
+
+# The headers inside a table imply it, unless it has pairs of its own.
+needs_header : Map(Str, Toml) -> Bool
+needs_header(entries) ->
+  entries.is_empty() | entries.values().any(|value| !has_header(value))
+
+# The text, then the value. An array too long for a line has one for each
+# element.
+write_wide : (Str, Toml) -> Str
+write_wide(text, value is Array(values)) -> (
+  line = write_value("", value)
+  if line.size() <= 80 return text.concat(line)
+  values.fold(text.concat("[\n"), |written, element|
+    write_value(written.concat("  "), element).concat(",\n")
+  ).concat("]")
+)
+write_wide(text, value) -> write_value(text, value)
+
+# The text, then the value on one line.
+write_value : (Str, Toml) -> Str
+write_value(text, String(string)) -> write_string(text, string)
+write_value(text, Int(number)) -> text.concat(number.inspect())
+write_value(text, Float(number)) -> text.concat(write_float(number))
+write_value(text, Bool(True)) -> text.concat("true")
+write_value(text, Bool(False)) -> text.concat("false")
+write_value(text, OffsetDateTime(both)) -> text.concat(write_offset_date_time(both))
+write_value(text, LocalDateTime(both)) -> text.concat(write_date_time(both))
+write_value(text, LocalDate(date)) -> text.concat(write_date(date))
+write_value(text, LocalTime(time)) -> text.concat(write_time(time))
+write_value(text, Array(values)) ->
+  write_separated(text.concat("["), values, write_value).concat("]")
+write_value(text, Table(entries)) if entries.is_empty() then text.concat("{}")
+write_value(text, Table(entries)) -> write_separated(
+  text.concat("{ "),
+  entries.to_list(),
+  |written, (key, value)| write_value(write_key(written, key).concat(" = "), value),
+).concat(" }")
+
+write_separated : (Str, List(a), (Str, a) -> Str) -> Str
+write_separated(text, [], _) -> text
+write_separated(text, [first, *rest], write) ->
+  rest.fold(write(text, first), |written, item| write(written.concat(", "), item))
+
+# Expectations -------------------------------------------------------------
+
+parses : (Str, List((Str, Toml))) -> Bool
+parses(text, entries) -> Toml.from_str(text) == Ok(Toml.table(entries))
+
+stops : (Str, Problem, Nat, Nat) -> Bool
+stops(text, problem, line, column) -> Toml.from_str(text).map_error(|error|
+  (error.problem(), error.line(), error.column())
+) == Error((problem, line, column))
+
+expect parses("", []) & parses("# only a comment", []) & parses("a = 1 # one", [("a", Int(1))])
+expect parses("a = [ 1, # one\n 'x',\n]", [("a", Array([Int(1), String("x")]))])
+expect parses("a = { b = 1,\n c = [] , }", [
+  ("a", Toml.table([("b", Int(1)), ("c", Array([]))])),
+])
+expect parses("a = 1979-05-27 07:32:00Z", [("a", OffsetDateTime({
+  date: {year: 1979, month: 5, day: 27},
+  time: {hour: 7, minute: 32, second: 0, nanosecond: 0},
+  offset_minutes: 0,
+}))])
+
+# A date before a space that no time follows ends there.
+expect parses("a = 1979-05-27 # day", [("a", LocalDate({year: 1979, month: 5, day: 27}))])
+expect stops("a = 1979-05-27 x", Expected("the end of the line"), 1, 16)
+expect stops("a = 1979-05-27 7", InvalidDateTime, 1, 5)
+expect stops("a = 1979-13-27", InvalidDateTime, 1, 5) & stops("a = 01", InvalidNumber, 1, 5)
+expect stops("a = 1e999", NumberTooBig, 1, 5)
+
+# An array of tables grows, and a header below it goes into its last table.
+expect parses("[[a]]\nb = 1\n[a.c]\n[[a]]\nb = 2", [("a", Array([
+  Toml.table([("b", Int(1)), ("c", Toml.table([]))]),
+  Toml.table([("b", Int(2))]),
+]))])
+
+# A table can follow the tables inside it, once.
+expect parses("[a.b]\nc = 1\n[a]\nd = 2", [
+  ("a", Toml.table([("b", Toml.table([("c", Int(1))])), ("d", Int(2))])),
+])
+expect stops("[a.b]\n[a]\n[a]", DuplicateKey("a"), 3, 2)
+expect stops("[a.b]\n[a]\nb = 2", DuplicateKey("b"), 3, 1)
+
+# What is complete cannot be added to: an inline table, an array, a table of
+# another section.
+expect stops("a = {b = 1}\na.c = 2", DuplicateKey("a.c"), 2, 1)
+expect stops("a = [{}]\n[[a]]", DuplicateKey("a"), 2, 3)
+expect stops("a.b = 1\n[a]", DuplicateKey("a"), 2, 2)
+expect stops("[a.b]\n[a]\nb.c = 1", DuplicateKey("b.c"), 3, 1)
+expect stops("[[a]]\n[a]", DuplicateKey("a"), 2, 2)
+expect parses("[a]\nb.c = 1\n[a.b.d]", [("a", Toml.table([
+  ("b", Toml.table([("c", Int(1)), ("d", Toml.table([]))])),
+]))])
+
+expect stops("a", Expected("`=`"), 1, 2) & stops("= 1", Expected("a key"), 1, 1)
+expect stops("a = 1 b = 2", Expected("the end of the line"), 1, 7)
+expect stops("[a", Expected("`]`"), 1, 3) & stops("[[a]", Expected("`]]`"), 1, 4)
+expect stops("a = [1 2]", Expected("`,` or `]`"), 1, 8)
+expect stops("a = {b = 1", Expected("`,` or `}`"), 1, 11)
+expect stops("é = 1", Expected("a key"), 1, 1) & stops("a = \"é\" x", Expected("the end of the line"), 1, 9)
+expect Toml.from_utf8(['#', 0xff]).map_error(.problem()) == Error(NotUtf8)
+expect Toml.from_utf8([0xef, 0xbb, 0xbf, 'a', '=', '1']) == Ok(Toml.table([("a", Int(1))]))
+
+nested : Nat -> Str
+nested(depth) -> "a = ".concat("[".repeat(depth)).concat("]".repeat(depth))
+
+expect Toml.from_str(nested(255)).is_ok() & stops(nested(256), NestedTooDeep, 1, 260)
+
+# A document is written as a person would: pairs before headers, no header that
+# another implies, and a long array on lines of its own.
+expect Toml.from_str("a.b.c = 1\nd = 2\n[[e.f]]\ng = {}\n[[e.f]]\nh = [{x = 1}, 2]")
+  .map(.encode()) == Ok("d = 2
+
+[a.b]
+c = 1
+
+[[e.f]]
+
+[e.f.g]
+
+[[e.f]]
+h = [{ x = 1 }, 2]
+")
+expect Toml.table([("a", Array(List.repeat(String("0123456789"), 6)))]).encode()
+  == "a = [\n".concat("  \"0123456789\",\n".repeat(6)).concat("]\n")
+expect Toml.table([("a b", Array([])), ("", Toml.table([]))]).encode()
+  == "\"a b\" = []\n\n[\"\"]\n"
+
+port_of : Toml -> Decode(Nat)
+port_of(value) -> (
+  fields = Fields.of(value)
+  fields.finish(fields.nat("port").default(8080))
+)
+
+expect port_of(Int(1)).result() == Error(Unexpected("a table", Int(1)))
+expect (
+  fields = Fields.of(Toml.table([("port", Int(1)), ("x", Int(2))]))
+  fields.finish_loose(fields.nat("port").required()).result() == Ok(1)
+)
+
+# The first of several errors is reported, in the order of the fields.
+expect Decode.sequence.{x: Int(1).string(), y: Int(2).boolean()}.result()
+  == Error(Unexpected("a string", Int(1)))
+
+# A path is written as the key would be, so it can be searched for.
+expect AtField("a b", AtIndex(0, AtField("c", UnknownField("d e")))).message()
+  == "`\"a b\"[0].c`: unknown key `\"d e\"`"

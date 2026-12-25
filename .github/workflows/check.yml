@@ -1,0 +1,26 @@
+# Runs the library's expectations and its examples', and the official tests of
+# TOML 1.1, on every pull request and on main.
+name: Check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/faun
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+      - run: faun test src/toml.fn
+      - run: faun test examples/config.fn
+      - run: faun test examples/release.fn
+      - run: faun docs src/toml.fn -o site --deny-warnings
+      - run: |
+          faun build --deny-warnings -o decode tests/decode.fn
+          go run github.com/toml-lang/toml-test/v2/cmd/toml-test@v2.2.0 \
+            test -toml=1.1 -decoder=./decode

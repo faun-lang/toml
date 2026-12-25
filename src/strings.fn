@@ -1,0 +1,265 @@
+# TOML's strings and keys, and what lies between tokens.
+
+import problem {Problem.*, Stop, Parsed, stopped}
+
+export {
+  read_string, read_key, write_string, write_key, write_path,
+  skip_spaces, skip_lines, end_line,
+}
+
+# Reads a string of any of the four kinds, from its first quote.
+read_string : List(U8) -> Parsed(Str)
+read_string(['"', '"', '"', *rest]) -> read_long(after_newline(rest), [], '"')
+read_string(['\'', '\'', '\'', *rest]) -> read_long(after_newline(rest), [], '\'')
+read_string(text) -> read_short(text)
+
+# Reads a string on one line, from its quote.
+read_short : List(U8) -> Parsed(Str)
+read_short(['\'', *rest]) -> (
+  after = rest.drop_while(|byte| byte != '\'' & is_plain(byte))
+  after is ['\'', *next] else return unclosed(after, "a closing `'`")
+  Ok((text_of(rest.keep(rest.size() - after.size()), rest)?, next))
+)
+read_short(['"', *rest]) -> (
+  after = rest.drop_while(is_basic)
+  before = rest.keep(rest.size() - after.size())
+  if after is ['"', *next] return Ok((text_of(before, rest)?, next))
+  read_basic(after, before)
+)
+read_short(at) -> stopped("a string", at)
+
+# The rest of a `"` string, `before` being its bytes so far.
+read_basic : (List(U8), List(U8)) -> Parsed(Str)
+read_basic(at is ['"', *rest], before) -> Ok((text_of(before, at)?, rest))
+read_basic(at is ['\\', *rest], before) -> (
+  (code, after) = read_escape(rest).set_error((InvalidEscape, at))?
+  read_basic(after, before.concat(utf8_of(code)))
+)
+read_basic(text, before) -> (
+  after = text.drop_while(is_basic)
+  if after.size() == text.size() return unclosed(text, "a closing `\"`")
+  read_basic(after, before.concat(text.keep(text.size() - after.size())))
+)
+
+# The rest of a string between three quotes, `before` being its bytes so far.
+# One or two quotes are text, also just before the three that end it.
+read_long : (List(U8), List(U8), U8) -> Parsed(Str)
+read_long(at is [a, b, c, *rest], before, quote)
+  if a == quote & b == quote & c == quote then (
+    more = rest.keep(2).keep_while(|byte| byte == quote)
+    Ok((text_of(before.concat(more), at)?, rest.drop(more.size())))
+  )
+read_long(at is ['\\', *rest], before, '"') -> (
+  if after_line_end(rest) is Ok(next) return read_long(next, before, '"')
+  (code, after) = read_escape(rest).set_error((InvalidEscape, at))?
+  read_long(after, before.concat(utf8_of(code)), '"')
+)
+read_long(['\r', '\n', *rest], before, quote) ->
+  read_long(rest, before.concat(['\r', '\n']), quote)
+read_long([byte, *rest], before, quote) if byte == quote | byte == '\n' then
+  read_long(rest, before.append(byte), quote)
+read_long(text, before, quote) -> (
+  after = text.drop_while(|byte|
+    byte != quote & is_plain(byte) & (byte != '\\' | quote == '\'')
+  )
+  if after.size() == text.size() return unclosed(
+    text,
+    if quote == '"' then "a closing `\"\"\"`" else "a closing `'''`",
+  )
+  read_long(after, before.concat(text.keep(text.size() - after.size())), quote)
+)
+
+# Why a string stopped before its closing quote.
+unclosed : (List(U8), Str) -> Result(_, Stop)
+unclosed(at is [byte, *_], _) if byte != '\n' & byte != '\r' then
+  Error((ControlCharacter, at))
+unclosed(at, quote) -> stopped(quote, at)
+
+text_of : (List(U8), List(U8)) -> Result(Str, Stop)
+text_of(bytes, at) -> Str.from_utf8(bytes).set_error((NotUtf8, at))
+
+# A byte that stands for itself in a string or a comment, quotes aside.
+is_plain : U8 -> Bool
+is_plain(byte) -> (byte >= 32 & byte != 127) | byte == '\t'
+
+is_basic : U8 -> Bool
+is_basic(byte) -> byte != '"' & byte != '\\' & is_plain(byte)
+
+# The input after a backslash's spaces, the line's end and all the space and
+# empty lines that follow.
+after_line_end : List(U8) -> Result(List(U8), [Missing])
+after_line_end(text) -> skip_spaces(text) is (
+  (['\n', *rest] | ['\r', '\n', *rest]) then Ok(after_blanks(rest))
+  _ then Error(Missing)
+)
+
+after_blanks : List(U8) -> List(U8)
+after_blanks(text) -> after_line_end(text).ok_or(skip_spaces(text))
+
+after_newline : List(U8) -> List(U8)
+after_newline(['\n', *rest] | ['\r', '\n', *rest]) -> rest
+after_newline(text) -> text
+
+# The character that a backslash before these bytes begins.
+read_escape : List(U8) -> Result((Nat, List(U8)), [Unknown])
+read_escape(['"', *rest]) -> Ok(('"', rest))
+read_escape(['\\', *rest]) -> Ok(('\\', rest))
+read_escape(['b', *rest]) -> Ok((8, rest))
+read_escape(['e', *rest]) -> Ok((27, rest))
+read_escape(['f', *rest]) -> Ok((12, rest))
+read_escape(['n', *rest]) -> Ok(('\n', rest))
+read_escape(['r', *rest]) -> Ok(('\r', rest))
+read_escape(['t', *rest]) -> Ok(('\t', rest))
+read_escape(['x', *rest]) -> read_code(rest, 2)
+read_escape(['u', *rest]) -> read_code(rest, 4)
+read_escape(['U', *rest]) -> read_code(rest, 8)
+read_escape(_) -> Error(Unknown)
+
+read_code : (List(U8), Nat) -> Result((Nat, List(U8)), [Unknown])
+read_code(text, width) -> (
+  digits = text.keep(width)
+  digits.size() == width else return Error(Unknown)
+  code = digits.try_fold(0, |code, digit| Ok(code * 16 + hex_value(digit)?))?
+  if code is 0xd800..0xdfff | code > 0x10ffff return Error(Unknown)
+  Ok((code, text.drop(width)))
+)
+
+hex_value : U8 -> Result(Nat, [Unknown])
+hex_value(byte is '0'..'9') -> Ok(byte.to_nat() - '0')
+hex_value(byte is 'a'..'f') -> Ok(byte.to_nat() - 'a' + 10)
+hex_value(byte is 'A'..'F') -> Ok(byte.to_nat() - 'A' + 10)
+hex_value(_) -> Error(Unknown)
+
+utf8_of : Nat -> List(U8)
+utf8_of(code)
+  if code < 0x80 then [U8.wrap(code)]
+  if code < 0x800 then [U8.wrap(0xc0 + code / 0x40), continuation(code)]
+  if code < 0x10000 then
+    [U8.wrap(0xe0 + code / 0x1000), continuation(code / 0x40), continuation(code)]
+  else [
+    U8.wrap(0xf0 + code / 0x40000),
+    continuation(code / 0x1000),
+    continuation(code / 0x40),
+    continuation(code),
+  ]
+
+continuation : Nat -> U8
+continuation(code) -> U8.wrap(0x80 + code % 0x40)
+
+# Reads a key, one name or several with dots between, and the space after it.
+read_key : List(U8) -> Parsed(List(Str))
+read_key(text) -> read_names(text, [])
+
+read_names : (List(U8), List(Str)) -> Parsed(List(Str))
+read_names(text, before) -> (
+  (name, after) = read_name(text)?
+  names = before.append(name)
+  skip_spaces(after) is (
+    ['.', *rest] then read_names(skip_spaces(rest), names)
+    rest then Ok((names, rest))
+  )
+)
+
+read_name : List(U8) -> Parsed(Str)
+read_name(text is ['"' | '\'', *_]) -> read_short(text)
+read_name(text) -> (
+  rest = text.drop_while(is_bare)
+  if rest.size() == text.size() return stopped("a key", text)
+  Ok((text_of(text.keep(text.size() - rest.size()), text)?, rest))
+)
+
+# A byte of a key that needs no quotes.
+is_bare : U8 -> Bool
+is_bare(byte) ->
+  byte.is_ascii_letter() | byte.is_ascii_digit() | byte == '-' | byte == '_'
+
+skip_spaces : List(U8) -> List(U8)
+skip_spaces(text) -> text.drop_while(|byte| byte == ' ' | byte == '\t')
+
+# Skips spaces, comments and line ends.
+skip_lines : List(U8) -> Result(List(U8), Stop)
+skip_lines(text) -> skip_spaces(text) is (
+  (['\n', *rest] | ['\r', '\n', *rest]) then skip_lines(rest)
+  ['#', *rest] then skip_lines(after_comment(rest)?)
+  rest then Ok(rest)
+)
+
+# Skips what may follow a value or a header on its line, and the line's end.
+end_line : List(U8) -> Result(List(U8), Stop)
+end_line(text) -> skip_spaces(text) is (
+  ['#', *rest] then end_line(after_comment(rest)?)
+  (['\n', *rest] | ['\r', '\n', *rest]) then Ok(rest)
+  [] then Ok([])
+  at then stopped("the end of the line", at)
+)
+
+after_comment : List(U8) -> Result(List(U8), Stop)
+after_comment(text) -> (
+  rest = text.drop_while(is_plain)
+  Str.is_utf8(text.keep(text.size() - rest.size())) else return Error((NotUtf8, text))
+  rest is ([] | ['\n', *_] | ['\r', '\n', *_]) else return Error((ControlCharacter, rest))
+  Ok(rest)
+)
+
+# The text, then the string in quotes with escapes where it needs them.
+write_string : (Str, Str) -> Str
+write_string(text, string) -> (
+  bytes = string.to_utf8()
+  if bytes.all(|byte| is_basic(byte) & byte != '\t') return text.concat("\"").concat(string).concat("\"")
+  escaped = Str.from_utf8(bytes.flat_map(escape)).ok_or(string)
+  text.concat("\"").concat(escaped).concat("\"")
+)
+
+escape : U8 -> List(U8)
+escape('"') -> ['\\', '"']
+escape('\\') -> ['\\', '\\']
+escape(8) -> ['\\', 'b']
+escape(12) -> ['\\', 'f']
+escape('\n') -> ['\\', 'n']
+escape('\r') -> ['\\', 'r']
+escape('\t') -> ['\\', 't']
+escape(byte)
+  if is_plain(byte) then [byte]
+  else ['\\', 'u', '0', '0', hex_digit(byte / 16), hex_digit(byte % 16)]
+
+hex_digit : U8 -> U8
+hex_digit(value) -> if value < 10 then '0' + value else 'a' + value - 10
+
+# The text, then the name, in quotes unless it can do without.
+write_key : (Str, Str) -> Str
+write_key(text, name) ->
+  if !name.is_empty() & name.to_utf8().all(is_bare) then text.concat(name)
+  else write_string(text, name)
+
+# The names as a key with dots.
+write_path : List(Str) -> Str
+write_path([]) -> ""
+write_path([first, *rest]) ->
+  rest.fold(write_key("", first), |text, name| write_key(text.concat("."), name))
+
+string : Str -> Result(Str, Problem)
+string(text) -> read_string(text.to_utf8())
+  .map(|(found, rest)| found.concat(Str.from_utf8(rest).ok_or("")))
+  .map_error(|(problem, _)| problem)
+
+expect string("\"a\\tb\\\"\\x41\\u00e9\\U0001F600\"") == Ok("a\tb\"Aé😀")
+expect string("'C:\\new'") == Ok("C:\\new") & string("\"\"") == Ok("")
+expect string("\"\"\"\na\\  \n\n  b\nc\"\"\"") == Ok("ab\nc")
+expect string("\"\"\"\"a\"\"\"\"\"") == Ok("\"a\"\"")
+expect string("'''\r\n'a''\\'''''") == Ok("'a''\\''")
+expect string("\"\"\"\\\n  \"\"\"") == Ok("")
+expect ["\\q", "\\ud800", "\\U00110000", "\\u12", "\\x"].all(|escaped|
+  string("\"${escaped}\"") == Error(InvalidEscape)
+)
+expect string("\"a") == Error(Expected("a closing `\"`"))
+expect string("'a\n'") == Error(Expected("a closing `'`"))
+expect string("'''a") == Error(Expected("a closing `'''`"))
+expect string("\"a\\e\"") == Str.from_utf8(['a', 27]).set_error(InvalidEscape)
+expect Str.from_utf8(['"', 1, '"']).map(string) == Ok(Error(ControlCharacter))
+
+expect ["", "plain", "q\" b\\ n\n r\r t\t", "é😀"].all(|text|
+  string(write_string("", text)) == Ok(text)
+)
+expect Str.from_utf8([0, 8, 12, 31, 127]).map(|text| write_string("", text))
+  == Ok("\"\\u0000\\b\\f\\u001f\\u007f\"")
+expect write_path(["a", "b c", "", "d-1"]) == "a.\"b c\".\"\".d-1"

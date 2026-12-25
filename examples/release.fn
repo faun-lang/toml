@@ -1,0 +1,25 @@
+# Raises the version in a package's description and writes it back.
+#
+#     printf 'name = "a"\nversion = "1.2.0"\n' | faun run examples/release.fn
+
+package {uses: {toml: "../src/toml"}}
+
+import toml {Toml.*, DecodeError.*}
+
+released : Toml -> Result(Toml, DecodeError)
+released(document) -> (
+  version = document.get("version")?.string().result()?
+  version.split(".") is [major, minor, _] & Nat.from_str(minor) is Ok(number)
+    else return Error(AtField("version", InvalidValue("not a version")))
+  document is Table(entries) else return Ok(document)
+  Ok(Table(entries.insert("version", String("${major}.${number + 1}.0"))))
+)
+
+expect Toml.from_str("version = \"1.2.3\"\n[author]\nname = \"Ada\"")
+  .map(|document| released(document).map(.encode()))
+  == Ok(Ok("version = \"1.3.0\"\n\n[author]\nname = \"Ada\"\n"))
+
+main!(host) -> host.try_run_stdin!(|{stdin, *}| (
+  document = Toml.from_utf8(stdin).map_error(.message())?
+  released(document).map(.encode()).map_error(.message())
+))

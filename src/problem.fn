@@ -1,0 +1,79 @@
+# Why a text is not TOML, and where.
+
+export {ParseError, Problem.*, Stop, Parsed, stopped, located}
+
+# Why parsing stopped, and the line and column where it did.
+ParseError : {problem: Problem, line: Nat, column: Nat}.(
+  # Describes the problem and where it is, as
+  # `expected a value at line 1, column 5`.
+  message : ParseError -> Str
+  message(ParseError({problem, line, column})) ->
+    "${problem.message()} at line ${line}, column ${column}"
+
+  # Returns what stopped parsing.
+  problem : ParseError -> Problem
+  problem(error) -> error.problem
+
+  # Returns the line parsing stopped at, counted from one.
+  line : ParseError -> Nat
+  line(error) -> error.line
+
+  # Returns the column parsing stopped at, in characters counted from one.
+  column : ParseError -> Nat
+  column(error) -> error.column
+
+  # Returns whether two errors are the same problem at the same place.
+  equals : (ParseError, ParseError) -> Bool
+)
+
+# What stopped parsing.
+#
+# `Expected` names what the grammar allows there. `DuplicateKey` has the key as
+# it was written, and also covers a key that would add to a value that is
+# already complete, such as an inline table.
+Problem : [
+  Expected(Str),
+  DuplicateKey(Str),
+  InvalidEscape,
+  InvalidNumber,
+  InvalidDateTime,
+  ControlCharacter,
+  NotUtf8,
+  NumberTooBig,
+  NestedTooDeep,
+].(
+  # Describes the problem in words.
+  message : Problem -> Str
+  message(Expected(name)) -> "expected ${name}"
+  message(DuplicateKey(key)) -> "the key `${key}` is already defined"
+  message(InvalidEscape) -> "invalid escape in a string"
+  message(InvalidNumber) -> "invalid number"
+  message(InvalidDateTime) -> "invalid date or time"
+  message(ControlCharacter) -> "control character that must be escaped"
+  message(NotUtf8) -> "invalid UTF-8"
+  message(NumberTooBig) -> "number too big for a float"
+  message(NestedTooDeep) -> "keys and arrays nested too deep"
+
+  # Returns whether two problems are the same.
+  equals : (Problem, Problem) -> Bool
+)
+
+# Why parsing stopped, and the input from where it did, which says where.
+Stop = (Problem, List(U8))
+
+# What was read, and the input after it.
+Parsed(a) = Result((a, List(U8)), Stop)
+
+stopped : (Str, List(U8)) -> Result(_, Stop)
+stopped(name, at) -> Error((Expected(name), at))
+
+# The problem placed in the input where `rest` begins. A column counts
+# characters, so the later bytes of one in UTF-8 are left out.
+located : (List(U8), Stop) -> ParseError
+located(input, (problem, rest)) -> (
+  read = input.keep(input.size() - rest.size())
+  line = read.count(|byte| byte == '\n') + 1
+  last_line = read.reverse().keep_while(|byte| byte != '\n')
+  column = last_line.count(|byte| byte < 0x80 | byte >= 0xc0) + 1
+  ParseError({problem, line, column})
+)

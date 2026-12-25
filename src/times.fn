@@ -1,0 +1,242 @@
+# TOML's dates and times, which are RFC 3339's with parts left out.
+#
+# They are plain records, so a library for dates can take and return them
+# without depending on this one.
+
+import faun {Timestamp}
+
+export {
+  Date, Time, DateTime, OffsetDateTime, Moment.*,
+  read_moment, write_date, write_time, write_date_time, write_offset_date_time,
+  timestamp_of, of_timestamp,
+}
+
+# A day of the Gregorian calendar, with its month and day counted from one.
+Date = {year: Int, month: Nat, day: Nat}
+
+# A time of day. A second of 60 is a leap second.
+Time = {hour: Nat, minute: Nat, second: Nat, nanosecond: Nat}
+
+# A day and a time in no particular time zone.
+DateTime = {date: Date, time: Time}
+
+# A day and a time where clocks are `offset_minutes` ahead of UTC, or behind it
+# if that is negative.
+OffsetDateTime = {date: Date, time: Time, offset_minutes: Int}
+
+Moment : [OnDate(Date), AtTime(Time), Local(DateTime), Fixed(OffsetDateTime)].(
+  equals : (Moment, Moment) -> Bool
+)
+
+# Reads the whole of a text as a date, a time or both.
+read_moment : List(U8) -> Result(Moment, [Malformed])
+read_moment(text is [_, _, ':', *_]) -> (
+  (time, rest) = read_time(text)?
+  rest.is_empty() else return Error(Malformed)
+  Ok(AtTime(time))
+)
+read_moment(text) -> (
+  date = read_date(text.keep(10))?
+  text.drop(10) is (
+    [] then Ok(OnDate(date))
+    ['T' | 't' | ' ', *clock] then (
+      (time, zone) = read_time(clock)?
+      if zone.is_empty() return Ok(Local({date, time}))
+      Ok(Fixed({date, time, offset_minutes: read_offset(zone)?}))
+    )
+    _ then Error(Malformed)
+  )
+)
+
+read_date : List(U8) -> Result(Date, [Malformed])
+read_date([y1, y2, y3, y4, '-', m1, m2, '-', d1, d2]) -> (
+  year = two_digits(y1, y2)? * 100 + two_digits(y3, y4)?
+  month = two_digits(m1, m2)?
+  day = two_digits(d1, d2)?
+  month is 1..12 & 1 <= day & day <= days_in_month(year, month)
+    else return Error(Malformed)
+  Ok({year: Int.of_nat(year), month, day})
+)
+read_date(_) -> Error(Malformed)
+
+# A time without its seconds is at the start of its minute.
+read_time : List(U8) -> Result((Time, List(U8)), [Malformed])
+read_time([h1, h2, ':', m1, m2, *rest]) -> (
+  hour = two_digits(h1, h2)?
+  minute = two_digits(m1, m2)?
+  hour < 24 & minute < 60 else return Error(Malformed)
+  rest is [':', s1, s2, *after] else return
+    Ok(({hour, minute, second: 0, nanosecond: 0}, rest))
+  second = two_digits(s1, s2)?
+  second <= 60 else return Error(Malformed)
+  (nanosecond, zone) = read_fraction(after)?
+  Ok(({hour, minute, second, nanosecond}, zone))
+)
+read_time(_) -> Error(Malformed)
+
+# Digits past the ninth are cut off, as TOML says, and not rounded.
+read_fraction : List(U8) -> Result((Nat, List(U8)), [Malformed])
+read_fraction(['.', *rest]) -> (
+  digits = rest.keep_while(.is_ascii_digit())
+  !digits.is_empty() else return Error(Malformed)
+  kept = digits.keep(9)
+  number = kept.fold(0, |value, digit| value * 10 + digit.to_nat() - '0')
+  Ok((number * 10.pow(9 - kept.size()), rest.drop(digits.size())))
+)
+read_fraction(rest) -> Ok((0, rest))
+
+read_offset : List(U8) -> Result(Int, [Malformed])
+read_offset(['Z' | 'z']) -> Ok(Int.zero)
+read_offset([sign is ('+' | '-'), h1, h2, ':', m1, m2]) -> (
+  hours = two_digits(h1, h2)?
+  minutes = two_digits(m1, m2)?
+  hours < 24 & minutes < 60 else return Error(Malformed)
+  ahead = Int.of_nat(hours * 60 + minutes)
+  Ok(if sign == '-' then -ahead else ahead)
+)
+read_offset(_) -> Error(Malformed)
+
+two_digits : (U8, U8) -> Result(Nat, [Malformed])
+two_digits(tens is '0'..'9', ones is '0'..'9') ->
+  Ok((tens.to_nat() - '0') * 10 + ones.to_nat() - '0')
+two_digits(_, _) -> Error(Malformed)
+
+days_in_month : (Nat, Nat) -> Nat
+days_in_month(year, 2)
+  if (year % 4 == 0 & year % 100 != 0) | year % 400 == 0 then 29
+  else 28
+days_in_month(_, 4 | 6 | 9 | 11) -> 30
+days_in_month(_, _) -> 31
+
+write_date : Date -> Str
+write_date({year, month, day}) -> (
+  sign = if year.is_negative() then "-" else ""
+  "${sign}${padded(year.abs(), 4)}-${padded(month, 2)}-${padded(day, 2)}"
+)
+
+write_time : Time -> Str
+write_time({hour, minute, second, nanosecond}) -> (
+  whole = "${padded(hour, 2)}:${padded(minute, 2)}:${padded(second, 2)}"
+  if nanosecond == 0 then whole
+  else "${whole}.${without_last_zeros(padded(nanosecond, 9))}"
+)
+
+write_date_time : DateTime -> Str
+write_date_time({date, time}) -> "${write_date(date)}T${write_time(time)}"
+
+write_offset_date_time : OffsetDateTime -> Str
+write_offset_date_time({date, time, offset_minutes}) ->
+  write_date_time({date, time}).concat(write_offset(offset_minutes))
+
+write_offset : Int -> Str
+write_offset(0) -> "Z"
+write_offset(minutes) -> (
+  sign = if minutes.is_negative() then "-" else "+"
+  size = minutes.abs()
+  "${sign}${padded(size / 60, 2)}:${padded(size % 60, 2)}"
+)
+
+padded : (Nat, Nat) -> Str
+padded(number, width) -> (
+  digits = number.inspect()
+  "0".repeat(width - digits.size()).concat(digits)
+)
+
+without_last_zeros : Str -> Str
+without_last_zeros(digits) ->
+  if digits.ends_with("0") then without_last_zeros(digits.drop_suffix("0")) else digits
+
+# A leap second is the same moment as the second after it, as in Unix time.
+timestamp_of : OffsetDateTime -> Timestamp
+timestamp_of({date, time: {hour, minute, second, nanosecond}, offset_minutes}) -> (
+  minutes = days_of_date(date) * 1440 + Int.of_nat(hour * 60 + minute) - offset_minutes
+  seconds = minutes * 60 + Int.of_nat(second)
+  Timestamp.of_unix_nanoseconds(seconds * 1000000000 + Int.of_nat(nanosecond))
+)
+
+# The moment as clocks at UTC show it.
+of_timestamp : Timestamp -> OffsetDateTime
+of_timestamp(at) -> (
+  seconds = at.to_unix_nanoseconds() / 1000000000
+  of_day = (seconds % 86400).abs()
+  time = {
+    hour: of_day / 3600,
+    minute: of_day / 60 % 60,
+    second: of_day % 60,
+    nanosecond: at.subsecond_nanoseconds(),
+  }
+  {date: date_of_days(seconds / 86400), time, offset_minutes: 0}
+)
+
+# The days from 1970-01-01, by Howard Hinnant's `days_from_civil`: years start
+# in March, so that a leap day ends one, and 400 of them are an era.
+days_of_date : Date -> Int
+days_of_date({year, month, day}) -> (
+  shifted_year = year - (month <= 2).to_int()
+  year_of_era = shifted_year % 400
+  day_of_year = Int.of_nat((153 * ((month + 9) % 12) + 2) / 5 + day) - 1
+  day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year
+  shifted_year / 400 * 146097 + day_of_era - 719468
+)
+
+# The inverse of `days_of_date`, by Hinnant's `civil_from_days`.
+date_of_days : Int -> Date
+date_of_days(days) -> (
+  shifted = days + 719468
+  day_of_era = (shifted % 146097).abs()
+  year_of_era =
+    (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365
+  day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+  shifted_month = (5 * day_of_year + 2) / 153
+  day = day_of_year - (153 * shifted_month + 2) / 5 + 1
+  month = if shifted_month < 10 then shifted_month + 3 else shifted_month - 9
+  year = shifted / 146097 * 400 + Int.of_nat(year_of_era) + (month <= 2).to_int()
+  {year, month, day}
+)
+
+moment : Str -> Result(Moment, [Malformed])
+moment(text) -> read_moment(text.to_utf8())
+
+noon : Time
+noon = {hour: 12, minute: 0, second: 0, nanosecond: 0}
+
+expect moment("2024-02-29") == Ok(OnDate({year: 2024, month: 2, day: 29}))
+expect moment("12:00") == Ok(AtTime(noon)) & moment("12:00:00") == Ok(AtTime(noon))
+expect moment("12:00:00.12345678999")
+  == Ok(AtTime({nanosecond: 123456789, *noon}))
+expect moment("0001-01-01 12:00")
+  == Ok(Local({date: {year: 1, month: 1, day: 1}, time: noon}))
+expect moment("2000-01-01t12:00-01:30") == Ok(Fixed({
+  date: {year: 2000, month: 1, day: 1},
+  time: noon,
+  offset_minutes: -90,
+}))
+expect [
+  "2023-02-29", "1900-02-29", "2024-00-01", "2024-13-01", "2024-04-31", "2024-1-01",
+  "2024-01-01T", "2024-01-01T24:00", "2024-01-01T12:00+24:00", "2024-01-01T12:00+0100",
+  "2024-01-01T12:00:00.Z", "2024-01-01T12:00ZZ", "12:60", "12:00:61", "12:00Z", "12:00:",
+].all(|text| moment(text) == Error(Malformed))
+
+written : Str -> Str
+written(text) -> moment(text) is (
+  Ok(OnDate(date)) then write_date(date)
+  Ok(AtTime(time)) then write_time(time)
+  Ok(Local(both)) then write_date_time(both)
+  Ok(Fixed(both)) then write_offset_date_time(both)
+  Error(Malformed) then "malformed"
+)
+
+expect written("0099-01-02") == "0099-01-02" & written("07:32") == "07:32:00"
+expect written("2000-01-01 00:00:60.250") == "2000-01-01T00:00:60.25"
+expect written("2000-01-01 00:00-00:30") == "2000-01-01T00:00:00-00:30"
+expect written("2000-01-01 00:00+00:00") == "2000-01-01T00:00:00Z"
+
+expect ["1970-01-01T00:00:00Z", "1969-12-31T23:59:59.75Z", "2000-02-29T01:02:03Z",
+  "0000-03-01T00:00:00Z", "9999-12-31T23:59:59Z"].all(|text| (
+  at = Timestamp.from_rfc3339(text)
+  at.is_ok()
+    & at.map(|found| write_offset_date_time(of_timestamp(found))) == Ok(text)
+    & at.map(|found| timestamp_of(of_timestamp(found))) == at
+))
+expect moment("1970-01-01T00:59:60+01:00") is Ok(Fixed(leap))
+  & timestamp_of(leap) == Timestamp.unix_epoch

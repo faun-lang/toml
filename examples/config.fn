@@ -1,0 +1,65 @@
+# Reads a program's settings into its own types, and says what is wrong where
+# they do not fit.
+#
+#     faun run examples/config.fn < examples/config.toml
+
+package {uses: {toml: "../src/toml"}}
+
+import toml {Toml, Decode, DecodeError.*, Fields}
+
+Level : [Quiet, Normal, Verbose].(
+  equals : (Level, Level) -> Bool
+  inspect : Level -> Str
+)
+
+Server = {host: Str, port: U16, tags: List(Str)}
+
+Config = {title: Str, level: Level, servers: List(Server)}
+
+config : Toml -> Decode(Config)
+config(value) -> (
+  fields = Fields.of(value)
+  fields.finish(Decode.sequence.{
+    title: fields.string("title").required(),
+    level: fields.field("level", level).default(Normal),
+    servers: fields.array("servers", server).default([]),
+  })
+)
+
+server : Toml -> Decode(Server)
+server(value) -> (
+  fields = Fields.of(value)
+  fields.finish(Decode.sequence.{
+    host: fields.string("host").required(),
+    port: fields.u16("port").default(443),
+    tags: fields.array("tags", Toml.string).default([]),
+  })
+)
+
+level : Toml -> Decode(Level)
+level(value) -> value.string().try_map(|name| name is (
+  "quiet" then Decode.of(Quiet)
+  "normal" then Decode.of(Normal)
+  "verbose" then Decode.of(Verbose)
+  _ then Decode.of_result(Error(InvalidValue("`${name}` is not a level")))
+))
+
+read : Str -> Result(Config, Str)
+read(text) -> Toml.decode_str(text, config).map_error(.message())
+
+expect read("title = \"Web\"\n[[servers]]\nhost = \"a.example\"") == Ok({
+  title: "Web",
+  level: Normal,
+  servers: [{host: "a.example", port: 443, tags: []}],
+})
+expect read("title = \"Web\"\n[[servers]]\nhost = \"a.example\"\nport = 70000")
+  == Error("`servers[0].port`: expected an integer from 0 to 65535, found 70000")
+expect read("title = \"Web\"\nlevel = \"loud\"") == Error("`level`: `loud` is not a level")
+expect read("title = \"Web\"\nlevle = \"quiet\"") == Error("unknown key `levle`")
+
+main!(host) -> host.try_run_stdin!(|{stdin, *}| (
+  found = Toml.decode_utf8(stdin, config).map_error(.message())?
+  servers = found.servers.map(|{host: name, port, *}| "${name}:${port.to_nat()}")
+  names = servers.join(", ")
+  Ok("${found.title} (${found.level}) runs on ${names}")
+))

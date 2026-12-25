@@ -1,0 +1,109 @@
+# TOML's integers and floats.
+
+export {Number.*, read_number, write_float}
+
+Number : [Whole(Int), Fractional(F64)].(
+  equals : (Number, Number) -> Bool
+)
+
+# Reads the whole of a text as a number.
+read_number : List(U8) -> Result(Number, [Malformed, TooBig])
+read_number(['0', 'x', *digits]) -> read_in_base(16, digits)
+read_number(['0', 'o', *digits]) -> read_in_base(8, digits)
+read_number(['0', 'b', *digits]) -> read_in_base(2, digits)
+read_number(['+' | '-', 'n', 'a', 'n'] | ['n', 'a', 'n']) -> Ok(Fractional(F64.nan))
+read_number(['+', 'i', 'n', 'f'] | ['i', 'n', 'f']) -> Ok(Fractional(F64.infinity))
+read_number(['-', 'i', 'n', 'f']) -> Ok(Fractional(-F64.infinity))
+read_number(text) -> (
+  digits = without_underscores(text, .is_ascii_digit())?
+  after = after_whole(after_sign(digits))?
+  if after.is_empty() return Ok(Whole(Int.from_utf8(digits).set_error(Malformed)?))
+  after_exponent(after_fraction(after)?)?.is_empty() else return Error(Malformed)
+  value = F64.from_utf8(digits).set_error(Malformed)?
+  value.is_finite() else return Error(TooBig)
+  Ok(Fractional(value))
+)
+
+read_in_base : (Nat, List(U8)) -> Result(Number, [Malformed])
+read_in_base(base, text) -> (
+  digits = without_underscores(text, |byte| digit_value(byte) < base)?
+  !digits.is_empty() & digits.all(|byte| digit_value(byte) < base)
+    else return Error(Malformed)
+  value = digits.fold(0, |value, digit| value * base + digit_value(digit))
+  Ok(Whole(Int.of_nat(value)))
+)
+
+# The value of a digit in bases up to 16. Any other byte has one too large for
+# them all.
+digit_value : U8 -> Nat
+digit_value(byte is '0'..'9') -> byte.to_nat() - '0'
+digit_value(byte is 'a'..'f') -> byte.to_nat() - 'a' + 10
+digit_value(byte is 'A'..'F') -> byte.to_nat() - 'A' + 10
+digit_value(_) -> 16
+
+# The text without its underscores, each of which must be between two digits.
+without_underscores : (List(U8), U8 -> Bool) -> Result(List(U8), [Malformed])
+without_underscores(text, is_digit) -> (
+  if !text.contains('_') return Ok(text)
+  is_apart = text.with_index().all(|(index, byte)|
+    byte != '_' | (
+      text.get(index + 1).map(is_digit) == Ok(True)
+        & index > 0
+        & text.get(index - 1).map(is_digit) == Ok(True)
+    )
+  )
+  if is_apart then Ok(text.drop_if(|byte| byte == '_')) else Error(Malformed)
+)
+
+after_sign : List(U8) -> List(U8)
+after_sign(['+' | '-', *rest]) -> rest
+after_sign(text) -> text
+
+# A whole part has no zero before its other digits.
+after_whole : List(U8) -> Result(List(U8), [Malformed])
+after_whole(['0', *rest]) -> Ok(rest)
+after_whole(text) -> after_digits(text)
+
+after_fraction : List(U8) -> Result(List(U8), [Malformed])
+after_fraction(['.', *rest]) -> after_digits(rest)
+after_fraction(text) -> Ok(text)
+
+after_exponent : List(U8) -> Result(List(U8), [Malformed])
+after_exponent(['e' | 'E', *rest]) -> after_digits(after_sign(rest))
+after_exponent(text) -> Ok(text)
+
+after_digits : List(U8) -> Result(List(U8), [Malformed])
+after_digits(text) -> (
+  rest = text.drop_while(.is_ascii_digit())
+  if rest.size() < text.size() then Ok(rest) else Error(Malformed)
+)
+
+# Faun writes a finite float with a point, so it reads back as a float.
+write_float : F64 -> Str
+write_float(value)
+  if value.is_finite() then value.inspect()
+  if value == F64.nan then "nan"
+  if value > 0.0 then "inf"
+  else "-inf"
+
+number : Str -> Result(Number, [Malformed, TooBig])
+number(text) -> read_number(text.to_utf8())
+
+expect number("-17") == Ok(Whole(-17)) & number("+0") == Ok(Whole(0 + -0))
+expect number("1_000_000") == Ok(Whole(Int.of_nat(1000000)))
+expect number("9223372036854775808") == Ok(Whole(Int.of_nat(9223372036854775808)))
+expect number("0xDEAD_beef") == Ok(Whole(Int.of_nat(0xdeadbeef)))
+expect number("0o755") == Ok(Whole(Int.of_nat(493)))
+expect number("0b1101") == Ok(Whole(Int.of_nat(13)))
+expect number("6.626e-34") == Ok(Fractional(6.626e-34))
+expect number("5e+22") == Ok(Fractional(5.0e22))
+expect number("-0.0") == Ok(Fractional(-0.0)) & number("-nan") == Ok(Fractional(F64.nan))
+expect number("1e400") == Error(TooBig) & number("1e-400") == Ok(Fractional(0.0))
+expect [
+  "", "+", "01", "-01", "1.", ".1", "1.e2", "1e", "1e+", "1.2.3", "1x", "_1", "1_", "1__0",
+  "1_.0", "1._0", "1_e2", "0x", "0x_1", "0xg", "+0x1", "0b2", "0o8", "0X1", "Inf", "--1",
+].all(|text| number(text) == Error(Malformed))
+
+expect [1.0, -0.0, 1.0e300, 5.0e-324, F64.infinity, -F64.infinity, F64.nan].all(|value|
+  number(write_float(value)) == Ok(Fractional(value))
+)
