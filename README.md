@@ -59,24 +59,30 @@ line to add to your package's `uses`.
 
 ## Decisions
 
-- **A key that nothing read is an error.** Most mistakes in a settings file
-  are misspelled keys, and a default would hide one. `finish_loose` accepts
-  such keys.
-- **A decoder has the shape of the [json](https://github.com/faun-lang/json)
-  library's,** so knowing one is knowing both.
-- **Dates and times are plain records.** They need no library for dates, and
-  one can take them as they are. A date and time with an offset is one moment,
-  so it also decodes to the standard library's `Timestamp`.
-- **Only TOML 1.1 is read.** It accepts every document of TOML 1.0. What this
-  library writes is also TOML 1.0, except an integer of more than 64 bits,
-  which many programs reject.
-- **An integer keeps every digit, and a float too big to be finite is an
-  error.** Neither is changed in silence.
-- **A table is a `Map`.** Its keys cannot repeat, it keeps their order, and two
-  tables with the same keys and values are equal.
-- **Comments and layout are not kept.** A tree says what a document means, so
-  writing one back loses its comments. Keeping them needs another kind of tree,
-  as Rust has in its separate `toml_edit`.
+If a table has a key that you never read, `finish` returns an error. Most
+mistakes in a settings file are misspelled keys, and a default would hide them.
+Use `finish_loose` to accept unknown keys.
+
+Decoders work the same way as in the [json](https://github.com/faun-lang/json)
+library.
+
+Dates and times are plain records, so you don't need a date library, and a date
+library can use them as they are. A date and time with an offset is one moment,
+so you can also decode it to the standard library's `Timestamp`.
+
+The library reads TOML 1.1, which includes every TOML 1.0 document. The
+documents it writes are also valid TOML 1.0, except for integers of more than 64
+bits, which many programs reject.
+
+Integers can be any size. A float too large to be finite, such as `1e999`, is an
+error.
+
+A table is a `Map`. Its keys can't repeat, it keeps their order, and two tables
+with the same keys and values are equal, whatever their order.
+
+Comments and layout aren't kept, so writing a document back loses its comments.
+Keeping them needs a different kind of tree. Rust has a separate crate for that,
+`toml_edit`.
 
 The parser passes every test of
 [toml-test](https://github.com/toml-lang/toml-test) for TOML 1.1, and reads
