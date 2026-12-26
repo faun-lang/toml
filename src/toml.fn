@@ -667,7 +667,7 @@ after_header(at, OfTable) -> stopped("`]`", at)
 # The pairs up to the next header, added to the entries.
 parse_pairs : (List(U8), Entries, Nat) -> Parsed(Entries)
 parse_pairs(text, entries, depth) -> skip_lines(text)? is (
-  rest is ([] | ['[', *_]) then Ok((entries, rest))
+  rest is ([] | ['[', *]) then Ok((entries, rest))
   start then (
     (read, after) = parse_pair(start, entries, depth)?
     parse_pairs(end_line(after)?, read, depth)
@@ -688,16 +688,16 @@ parse_pair(start, entries, depth) -> (
 # A value from its first byte. Keys and arrays in it nest up to `depth` deep.
 parse_value : (List(U8), Nat) -> Parsed(Toml)
 parse_value(text, depth) -> text is (
-  ['"' | '\'', *_] then (
+  ['"' | '\'', *] then (
     (string, rest) = read_string(text)?
     Ok((String(string), rest))
   )
   ['t', 'r', 'u', 'e', *rest] then Ok((Bool(True), rest))
   ['f', 'a', 'l', 's', 'e', *rest] then Ok((Bool(False), rest))
-  ['[' | '{', *_] if depth == 0 then Error((NestedTooDeep, text))
+  ['[' | '{', *] if depth == 0 then Error((NestedTooDeep, text))
   ['[', *rest] then parse_array(rest, [], depth - 1)
   ['{', *rest] then parse_inline_table(rest, Map.empty, depth)
-  ['0'..'9' | '+' | '-' | 'i' | 'n', *_] then parse_scalar(text)
+  ['0'..'9' | '+' | '-' | 'i' | 'n', *] then parse_scalar(text)
   _ then stopped("a value", text)
 )
 
@@ -735,7 +735,7 @@ parse_scalar : List(U8) -> Parsed(Toml)
 parse_scalar(start) -> (
   text = scalar_text(start)
   rest = start.drop(text.size())
-  if text is ([_, _, _, _, '-', *_] | [_, _, ':', *_]) & is_digit_first(text) then (
+  if text is (['0'..'9', _, _, _, '-', *] | ['0'..'9', _, ':', *]) then (
     moment = read_moment(text).set_error((InvalidDateTime, start))?
     Ok((of_moment(moment), rest))
   )
@@ -759,9 +759,6 @@ scalar_text(start) -> (
 is_scalar : U8 -> Bool
 is_scalar(byte) -> byte.is_ascii_letter() | byte.is_ascii_digit()
   | byte is ('+' | '-' | '.' | ':' | '_')
-
-is_digit_first : List(U8) -> Bool
-is_digit_first(text) -> text is ['0'..'9', *_]
 
 of_moment : Moment -> Toml
 of_moment(OnDate(date)) -> LocalDate(date)
@@ -791,7 +788,7 @@ inner_entries : (Entry, Entry) -> Result(Entries, [Taken])
 inner_entries(Open(Dotted, inner), _) -> Ok(inner)
 inner_entries(_, Complete(_)) -> Error(Taken)
 inner_entries(Open(_, inner), _) -> Ok(inner)
-inner_entries(Tables([*_, last]), _) -> Ok(last)
+inner_entries(Tables([*, last]), _) -> Ok(last)
 inner_entries(_, _) -> Error(Taken)
 
 # The entries with the new entry at the key, which `added_to` has accepted.
@@ -830,7 +827,7 @@ write_document(entries) -> write_sections(write_pairs("", entries), entries, [])
 write_pairs : (Str, Map(Str, Toml)) -> Str
 write_pairs(text, entries) -> entries.fold(text, |written, key, value|
   if has_header(value) then written
-  else write_wide(write_key(written, key).concat(" = "), value).concat("\n")
+  else write_wide("${write_key(written, key)} = ", value).concat("\n")
 )
 
 # The text, then the tables among the entries, each after its header.
@@ -839,30 +836,32 @@ write_sections(text, entries, path) -> entries.fold(text, |written, key, value| 
   keys = path.append(key)
   value is (
     Table(inner) then (
-      headed = if needs_header(inner) then write_header(written, "[", keys, "]") else written
+      headed =
+        if needs_header(inner) then write_header(written, OfTable, keys) else written
       write_sections(write_pairs(headed, inner), inner, keys)
     )
     Array(tables) if has_header(value) then tables.fold(written, |before, table| (
-      inner = table is (
-        Table(found) then found
-        _ then Map.empty
-      )
-      headed = write_header(before, "[[", keys, "]]")
+      table is Table(inner) else return before
+      headed = write_header(before, OfArray, keys)
       write_sections(write_pairs(headed, inner), inner, keys)
     ))
     _ then written
   )
 ))
 
-write_header : (Str, Str, List(Str), Str) -> Str
-write_header(text, open, keys, close) -> (
+write_header : (Str, Section, List(Str)) -> Str
+write_header(text, section, keys) -> (
   gap = if text.is_empty() then "" else "\n"
-  text.concat(gap).concat(open).concat(write_path(keys)).concat(close).concat("\n")
+  path = write_path(keys)
+  section is (
+    OfTable then "${text}${gap}[${path}]\n"
+    OfArray then "${text}${gap}[[${path}]]\n"
+  )
 )
 
 has_header : Toml -> Bool
 has_header(Table(_)) -> True
-has_header(Array([first, *rest])) -> [first, *rest].all(|value| value is Table(_))
+has_header(Array(values)) -> !values.is_empty() & values.all(|value| value is Table(_))
 has_header(_) -> False
 
 # A table needs a header when it is empty or has pairs of its own. Otherwise the
@@ -877,9 +876,11 @@ write_wide : (Str, Toml) -> Str
 write_wide(text, value is Array(values)) -> (
   line = write_value("", value)
   if line.size() <= 80 return text.concat(line)
-  values.fold(text.concat("[\n"), |written, element|
-    write_value(written.concat("  "), element).concat(",\n")
-  ).concat("]")
+  values
+    .fold("${text}[\n", |written, element|
+      write_value("${written}  ", element).concat(",\n")
+    )
+    .concat("]")
 )
 write_wide(text, value) -> write_value(text, value)
 
@@ -888,25 +889,25 @@ write_value : (Str, Toml) -> Str
 write_value(text, String(string)) -> write_string(text, string)
 write_value(text, Int(number)) -> text.concat(number.inspect())
 write_value(text, Float(number)) -> text.concat(write_float(number))
-write_value(text, Bool(True)) -> text.concat("true")
-write_value(text, Bool(False)) -> text.concat("false")
+write_value(text, Bool(True)) -> "${text}true"
+write_value(text, Bool(False)) -> "${text}false"
 write_value(text, OffsetDateTime(both)) -> text.concat(write_offset_date_time(both))
 write_value(text, LocalDateTime(both)) -> text.concat(write_date_time(both))
 write_value(text, LocalDate(date)) -> text.concat(write_date(date))
 write_value(text, LocalTime(time)) -> text.concat(write_time(time))
 write_value(text, Array(values)) ->
-  write_separated(text.concat("["), values, write_value).concat("]")
-write_value(text, Table(entries)) if entries.is_empty() then text.concat("{}")
+  write_separated("${text}[", values, write_value).concat("]")
+write_value(text, Table(entries)) if entries.is_empty() then "${text}{}"
 write_value(text, Table(entries)) -> write_separated(
-  text.concat("{ "),
+  "${text}{ ",
   entries.to_list(),
-  |written, (key, value)| write_value(write_key(written, key).concat(" = "), value),
+  |written, (key, value)| write_value("${write_key(written, key)} = ", value),
 ).concat(" }")
 
 write_separated : (Str, List(a), (Str, a) -> Str) -> Str
 write_separated(text, [], _) -> text
 write_separated(text, [first, *rest], write) ->
-  rest.fold(write(text, first), |written, item| write(written.concat(", "), item))
+  rest.fold(write(text, first), |written, item| write("${written}, ", item))
 
 # Expectations -------------------------------------------------------------
 

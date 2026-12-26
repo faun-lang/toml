@@ -3,8 +3,14 @@
 import problem {Problem.*, Stop, Parsed, stopped}
 
 export {
-  read_string, read_key, write_string, write_key, write_path,
-  skip_spaces, skip_lines, end_line,
+  read_string,
+  read_key,
+  write_string,
+  write_key,
+  write_path,
+  skip_spaces,
+  skip_lines,
+  end_line,
 }
 
 # Reads a string of any of the four kinds, from its first quote.
@@ -13,16 +19,21 @@ read_string(['"', '"', '"', *rest]) -> read_long(after_newline(rest), [], '"')
 read_string(['\'', '\'', '\'', *rest]) -> read_long(after_newline(rest), [], '\'')
 read_string(text) -> read_short(text)
 
+split_while : (List(U8), U8 -> Bool) -> (List(U8), List(U8))
+split_while(text, test) -> (
+  end = text.find_index(|byte| !test(byte)).ok_or(text.size())
+  text.split_at(end)
+)
+
 # Reads a string on one line, from its quote.
 read_short : List(U8) -> Parsed(Str)
 read_short(['\'', *rest]) -> (
-  after = rest.drop_while(|byte| byte != '\'' & is_plain(byte))
+  (bytes, after) = split_while(rest, |byte| byte != '\'' & is_plain(byte))
   after is ['\'', *next] else return unclosed(after, "a closing `'`")
-  Ok((text_of(rest.keep(rest.size() - after.size()), rest)?, next))
+  Ok((text_of(bytes, rest)?, next))
 )
 read_short(['"', *rest]) -> (
-  after = rest.drop_while(is_basic)
-  before = rest.keep(rest.size() - after.size())
+  (before, after) = split_while(rest, is_basic)
   if after is ['"', *next] return Ok((text_of(before, rest)?, next))
   read_basic(after, before)
 )
@@ -36,9 +47,9 @@ read_basic(at is ['\\', *rest], before) -> (
   read_basic(after, before.concat(utf8_of(code)))
 )
 read_basic(text, before) -> (
-  after = text.drop_while(is_basic)
-  if after.size() == text.size() return unclosed(text, "a closing `\"`")
-  read_basic(after, before.concat(text.keep(text.size() - after.size())))
+  (bytes, after) = split_while(text, is_basic)
+  if bytes.is_empty() return unclosed(text, "a closing `\"`")
+  read_basic(after, before.concat(bytes))
 )
 
 # The rest of a string between three quotes. `before` holds its bytes so far.
@@ -60,19 +71,19 @@ read_long(['\r', '\n', *rest], before, quote) ->
 read_long([byte, *rest], before, quote) if byte == quote | byte == '\n' then
   read_long(rest, before.append(byte), quote)
 read_long(text, before, quote) -> (
-  after = text.drop_while(|byte|
+  (bytes, after) = split_while(text, |byte|
     byte != quote & is_plain(byte) & (byte != '\\' | quote == '\'')
   )
-  if after.size() == text.size() return unclosed(
+  if bytes.is_empty() return unclosed(
     text,
     if quote == '"' then "a closing `\"\"\"`" else "a closing `'''`",
   )
-  read_long(after, before.concat(text.keep(text.size() - after.size())), quote)
+  read_long(after, before.concat(bytes), quote)
 )
 
 # The error for a string that stopped before its closing quote.
 unclosed : (List(U8), Str) -> Result(_, Stop)
-unclosed(at is [byte, *_], _) if byte != '\n' & byte != '\r' then
+unclosed(at is [byte, *], _) if byte != '\n' & byte != '\r' then
   Error((ControlCharacter, at))
 unclosed(at, quote) -> stopped(quote, at)
 
@@ -163,11 +174,11 @@ read_names(text, before) -> (
 )
 
 read_name : List(U8) -> Parsed(Str)
-read_name(text is ['"' | '\'', *_]) -> read_short(text)
+read_name(text is ['"' | '\'', *]) -> read_short(text)
 read_name(text) -> (
-  rest = text.drop_while(is_bare)
-  if rest.size() == text.size() return stopped("a key", text)
-  Ok((text_of(text.keep(text.size() - rest.size()), text)?, rest))
+  (name, rest) = split_while(text, is_bare)
+  if name.is_empty() return stopped("a key", text)
+  Ok((text_of(name, text)?, rest))
 )
 
 # Returns whether a byte can be in a key without quotes.
@@ -197,9 +208,9 @@ end_line(text) -> skip_spaces(text) is (
 
 after_comment : List(U8) -> Result(List(U8), Stop)
 after_comment(text) -> (
-  rest = text.drop_while(is_plain)
-  Str.is_utf8(text.keep(text.size() - rest.size())) else return Error((NotUtf8, text))
-  rest is ([] | ['\n', *_] | ['\r', '\n', *_]) else return Error((ControlCharacter, rest))
+  (comment, rest) = split_while(text, is_plain)
+  Str.is_utf8(comment) else return Error((NotUtf8, text))
+  rest is ([] | ['\n', *] | ['\r', '\n', *]) else return Error((ControlCharacter, rest))
   Ok(rest)
 )
 
@@ -207,9 +218,10 @@ after_comment(text) -> (
 write_string : (Str, Str) -> Str
 write_string(text, string) -> (
   bytes = string.to_utf8()
-  if bytes.all(|byte| is_basic(byte) & byte != '\t') return text.concat("\"").concat(string).concat("\"")
-  escaped = Str.from_utf8(bytes.flat_map(escape)).ok_or(string)
-  text.concat("\"").concat(escaped).concat("\"")
+  content =
+    if bytes.all(|byte| is_basic(byte) & byte != '\t') then string
+    else Str.from_utf8(bytes.flat_map(escape)).ok_or(string)
+  "${text}\"${content}\""
 )
 
 escape : U8 -> List(U8)
@@ -237,7 +249,7 @@ write_key(text, name) ->
 write_path : List(Str) -> Str
 write_path([]) -> ""
 write_path([first, *rest]) ->
-  rest.fold(write_key("", first), |text, name| write_key(text.concat("."), name))
+  rest.fold(write_key("", first), |text, name| write_key("${text}.", name))
 
 string : Str -> Result(Str, Problem)
 string(text) -> read_string(text.to_utf8())
@@ -265,3 +277,8 @@ expect ["", "plain", "q\" b\\ n\n r\r t\t", "é😀"].all(|text|
 expect Str.from_utf8([0, 8, 12, 31, 127]).map(|text| write_string("", text))
   == Ok("\"\\u0000\\b\\f\\u001f\\u007f\"")
 expect write_path(["a", "b c", "", "d-1"]) == "a.\"b c\".\"\".d-1"
+expect read_key("owner . 'a.b' = 1".to_utf8())
+  == Ok((["owner", "a.b"], "= 1".to_utf8()))
+expect read_string("\"a\\tb\", 2".to_utf8()) == Ok(("a\tb", ", 2".to_utf8()))
+expect skip_lines("# café\r\nname".to_utf8()) == Ok("name".to_utf8())
+expect skip_lines(['#', 'a', 1, '\n']) == Error((ControlCharacter, [1, '\n']))

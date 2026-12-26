@@ -16,9 +16,10 @@ read_number(['+', 'i', 'n', 'f'] | ['i', 'n', 'f']) -> Ok(Fractional(F64.infinit
 read_number(['-', 'i', 'n', 'f']) -> Ok(Fractional(-F64.infinity))
 read_number(text) -> (
   digits = without_underscores(text, .is_ascii_digit())?
-  after = after_whole(after_sign(digits))?
-  if after.is_empty() return Ok(Whole(Int.from_utf8(digits).set_error(Malformed)?))
-  after_exponent(after_fraction(after)?)?.is_empty() else return Error(Malformed)
+  suffix = after_whole(after_sign(digits))?
+  if suffix.is_empty() return Int.from_utf8(digits).set_error(Malformed).map(Whole)
+  exponent = after_fraction(suffix)?
+  after_exponent(exponent)?.is_empty() else return Error(Malformed)
   value = F64.from_utf8(digits).set_error(Malformed)?
   value.is_finite() else return Error(TooBig)
   Ok(Fractional(value))
@@ -44,15 +45,17 @@ digit_value(_) -> 16
 # The text without its underscores, each of which must be between two digits.
 without_underscores : (List(U8), U8 -> Bool) -> Result(List(U8), [Malformed])
 without_underscores(text, is_digit) -> (
-  if !text.contains('_') return Ok(text)
-  is_apart = text.with_index().all(|(index, byte)|
-    byte != '_' | (
-      text.get(index + 1).map(is_digit) == Ok(True)
-        & index > 0
+  text.contains('_') else return Ok(text)
+  between_digits = text
+    .with_index()
+    .all(|(index, byte)|
+      byte != '_' | (
+        index > 0
         & text.get(index - 1).map(is_digit) == Ok(True)
+        & text.get(index + 1).map(is_digit) == Ok(True)
+      )
     )
-  )
-  if is_apart then Ok(text.drop_if(|byte| byte == '_')) else Error(Malformed)
+  if between_digits then Ok(text.drop_if(|byte| byte == '_')) else Error(Malformed)
 )
 
 after_sign : List(U8) -> List(U8)

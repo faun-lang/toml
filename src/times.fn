@@ -30,7 +30,7 @@ Moment : [OnDate(Date), AtTime(Time), Local(DateTime), Fixed(OffsetDateTime)].(
 
 # Reads the whole of a text as a date, a time or both.
 read_moment : List(U8) -> Result(Moment, [Malformed])
-read_moment(text is [_, _, ':', *_]) -> (
+read_moment(text is [_, _, ':', *]) -> (
   (time, rest) = read_time(text)?
   rest.is_empty() else return Error(Malformed)
   Ok(AtTime(time))
@@ -86,7 +86,7 @@ read_fraction(['.', *rest]) -> (
 read_fraction(rest) -> Ok((0, rest))
 
 read_offset : List(U8) -> Result(Int, [Malformed])
-read_offset(['Z' | 'z']) -> Ok(Int.zero)
+read_offset(['Z' | 'z']) -> Ok(0)
 read_offset([sign is ('+' | '-'), h1, h2, ':', m1, m2]) -> (
   hours = two_digits(h1, h2)?
   minutes = two_digits(m1, m2)?
